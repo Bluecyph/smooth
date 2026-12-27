@@ -278,11 +278,13 @@ fn app_indicators(l: &mut List) {
         if on {
             ui.p.fill(cell, 10.0, c.accent.alpha(0.14));
             ui.p.stroke(cell, 10.0, 1.5, c.accent);
+            let mut q = cell.inset(9.0, 0.0);
+            super::bar::indicator_sample(ui, q.cut_left(42.0).center(42.0, 40.0));
+            q.cut_left(7.0);
+            ui.text(label, q, 13.0, 600, c.text);
+        } else {
+            ui.center(label, cell, 13.0, 400, c.dim);
         }
-        let mut q = cell.inset(9.0, 0.0);
-        super::bar::indicator_sample(ui, q.cut_left(42.0).center(42.0, 40.0), style);
-        q.cut_left(7.0);
-        ui.text(label, q, 13.0, if on { 600 } else { 400 }, if on { c.text } else { c.dim });
         let spot = ui.spot(cell, label, 10.0, Act::Set(Rc::new(move |c| c.bar.app_indicator = style)));
         spot.role = Role::Radio(on);
         spot.detail = title.into();
