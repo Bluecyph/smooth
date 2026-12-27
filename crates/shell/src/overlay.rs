@@ -51,9 +51,6 @@ impl Panel {
         if let (What::Home | What::Weather, Slot::Bar(i @ (Island::Status | Island::Pill))) = (&panel.what, slot) {
             panel.anchor = Some(i);
         }
-        if matches!((&panel.what, slot), (What::Quick(Quick::Inputs), Slot::Bar(Island::Privacy))) {
-            panel.anchor = Some(Island::Privacy);
-        }
         panel
     }
 
@@ -67,7 +64,13 @@ impl Panel {
 
     /// A second click on the same button closes the panel. A different button moves it.
     pub fn same_target(&self, other: &Self) -> bool {
-        self.monitor == other.monitor && self.anchor == other.anchor && (self.what == other.what || matches!((&self.what, &other.what), (What::Quick(_), What::Quick(_))))
+        let same = match (&self.what, &other.what) {
+            // The volume and microphone buttons share the status island but
+            // have independent toggles when the panels float above it.
+            (What::Quick(a), What::Quick(b)) => (*a == Quick::Inputs) == (*b == Quick::Inputs),
+            _ => self.what == other.what,
+        };
+        self.monitor == other.monitor && self.anchor == other.anchor && same
     }
 }
 
@@ -1197,8 +1200,9 @@ mod tests {
     #[test]
     fn quick_subpages_share_their_toggle_but_home_and_weather_do_not() {
         let main = Panel::from_button(What::Quick(Quick::Main), 3, Slot::Bar(Island::Status), Rect::default());
-        let inputs = Panel::from_button(What::Quick(Quick::Inputs), 3, Slot::Bar(Island::Privacy), Rect::default());
-        assert_eq!(inputs.anchor, Some(Island::Privacy));
+        let inputs = Panel::from_button(What::Quick(Quick::Inputs), 3, Slot::Bar(Island::Status), Rect::default());
+        assert_eq!(inputs.anchor, Some(Island::Status));
+        assert!(inputs.same_target(&inputs));
         assert!(!main.same_target(&inputs));
         assert!(main.same_target(&Panel::new(What::Quick(Quick::Sound), 3, Rect::default())));
         assert!(!main.same_target(&Panel::from_button(What::Home, 3, Slot::Bar(Island::Status), Rect::default())));

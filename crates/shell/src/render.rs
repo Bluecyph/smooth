@@ -274,7 +274,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             What::Quick(Quick::Main)
         }
         "sound" => What::Quick(Quick::Sound),
-        "inputs" | "voice" | "voice-muted" | "voice-quick" | "voice-camera" | "voice-bar" | "camera-only" | "mic-only" => {
+        "inputs" | "voice" | "voice-muted" | "voice-quick" | "voice-camera" | "voice-bar" | "camera-only" | "mic-only" | "status-devices" => {
             st.sound.inputs = vec![
                 os::audio::Input { id: "desk".into(), name: "Desk microphone".into(), active: true, apps: vec!["Discord.exe".into()], ..Default::default() },
                 os::audio::Input { id: "headset".into(), name: "Headset microphone".into(), muted: true, ..Default::default() },
@@ -282,7 +282,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             ];
             let on = name == "voice-muted";
             st.discord = Some(os::voice::Discord { window: 0, pid: 0, muted: on, deafened: on });
-            if matches!(name, "voice-camera" | "camera-only" | "voice-bar") {
+            if matches!(name, "voice-camera" | "camera-only" | "voice-bar" | "status-devices") {
                 st.in_use.camera.push("Camera.exe".into());
             }
             if matches!(name, "camera-only" | "mic-only") {
@@ -292,6 +292,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             match name {
                 "inputs" => What::Quick(Quick::Inputs),
                 "voice-quick" => What::Quick(Quick::Main),
+                "mic-only" | "camera-only" | "status-devices" => What::Island(Island::Status),
                 "voice-bar" => {
                     st.cfg.repair();
                     return Some(vec![]);

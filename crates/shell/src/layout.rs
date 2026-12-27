@@ -23,9 +23,8 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     let mut items: Vec<_> = order.iter().map(|i| Item { kind: *i, w: if *i == Island::Apps { 0.0 } else { bar::size(st, sh, *ctx, *i).0 } }).collect();
     // Keep the user's position in the order even when all favourite apps are closed.
     items.retain(|i| i.kind != Island::Tray || i.w > 0.0);
-    // An idle privacy pill has no slot or gap. A device panel opened from it
-    // must stay reachable when capture stops while the panel is open.
-    items.retain(|i| i.kind != Island::Privacy || i.w > 0.0 || matches!(grown, Some((Island::Privacy, _))));
+    // Keep the saved position but leave no gap when there are no call controls.
+    items.retain(|i| i.kind != Island::Privacy || i.w > 0.0);
     // Centred apps need equal room on both sides even when the widgets differ.
     let n = st.tasks_on(ctx.monitor).len();
     let pad = 2.0 * bar::APP_PAD + bar::SLOT;
@@ -213,20 +212,25 @@ mod tests {
         assert_eq!(n, ctx.apps);
     }
     #[test]
-    fn privacy_is_conditional_and_can_finish_an_open_panel_after_capture_stops() {
+    fn only_communication_controls_get_a_separate_slot() {
         let sh = shared();
         let (mut ctx, mut st) = screen(1920.0, 1080.0);
         let idle = islands(&st, &sh, &mut ctx, None);
         assert!(!idle.iter().any(|p| p.0 == Island::Privacy));
         st.in_use.camera.push("Camera".into());
+        let camera = islands(&st, &sh, &mut ctx, None);
+        assert_eq!(camera.len(), idle.len());
+        assert!(!camera.iter().any(|p| p.0 == Island::Privacy));
+        st.discord = Some(smooth_platform::voice::Discord { window: 1, pid: 1, muted: true, deafened: false });
         let active = islands(&st, &sh, &mut ctx, None);
         assert_eq!(active.len(), idle.len() + 1);
         let pill = active.iter().find(|p| p.0 == Island::Privacy).unwrap().1;
-        assert_eq!((pill.w, pill.h), (bar::COMPACT, bar::H));
+        assert_eq!((pill.w, pill.h), (108.0, bar::H));
         assert!(active.windows(2).all(|p| p[0].1.right() <= p[1].1.x));
         st.in_use.camera.clear();
-        let held = islands(&st, &sh, &mut ctx, Some((Island::Privacy, (384.0, 420.0))));
-        let open = held.iter().find(|p| p.0 == Island::Privacy).unwrap().1;
+        st.discord = None;
+        let held = islands(&st, &sh, &mut ctx, Some((Island::Status, (384.0, 420.0))));
+        let open = held.iter().find(|p| p.0 == Island::Status).unwrap().1;
         assert_eq!((open.w, open.h), (384.0, 420.0));
         assert_eq!(islands(&st, &sh, &mut ctx, None), idle);
     }

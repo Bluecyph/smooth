@@ -1867,9 +1867,6 @@ impl App {
             None => self.here(),
         });
         let mut panel = Panel::new(what, monitor, from.unwrap_or_default());
-        if matches!(panel.what, What::Quick(Quick::Inputs | Quick::Sound)) && self.shown.panel.as_ref().is_some_and(|p| p.monitor == monitor && p.anchor == Some(Island::Privacy)) {
-            panel.anchor = Some(Island::Privacy);
-        }
         if from.is_none() {
             panel.from = self.panel_button(&panel).unwrap_or_default();
         }
@@ -1883,13 +1880,7 @@ impl App {
         if !floating || !panel.can_expand() {
             return s.island(island).or_else(|| s.island(Island::Pill));
         }
-        let target = if island == Island::Privacy {
-            &What::Quick(Quick::Inputs)
-        } else if matches!(panel.what, What::Quick(_)) {
-            &What::Quick(Quick::Main)
-        } else {
-            &panel.what
-        };
+        let target = if matches!(panel.what, What::Quick(_)) && panel.what != What::Quick(Quick::Inputs) { &What::Quick(Quick::Main) } else { &panel.what };
         let bar = s.surface(Slot::Bar(island)).or_else(|| s.surface(Slot::Bar(Island::Pill)))?;
         let button = bar.page.out.spots.iter().find(|b| matches!(&b.act, Act::Toggle(w) if w == target));
         Some(button.map_or(bar.rect, |b| b.r.offset(bar.rect.x, bar.rect.y)))
