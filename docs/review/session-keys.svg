@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="278" viewBox="0 0 840 278">
+<title>What happens to a playback button after refresh?</title>
+<rect width="840" height="278" rx="22" fill="#14161e"/>
+<g font-family="Segoe UI,Arial,sans-serif" fill="#f4f5fc">
+<text x="28" y="40" font-weight="600" font-size="25" fill="#f4f5fc">What happens to a playback button after refresh?</text>
+<text x="28" y="69" font-weight="400" font-size="17" fill="#b7bccd">The same app can close one Windows media session and create a different one.</text>
+<rect x="22" y="88" width="796" height="50" rx="11" fill="#242733"/><rect x="34" y="102" width="4" height="22" rx="2" fill="#b9c5ff"/>
+<text x="54" y="120" font-weight="500" font-size="18" fill="#f4f5fc">Same sessions in a new order</text>
+<path d="M350 113h22m-7-7 7 7-7 7" stroke="#b9c5ff" fill="none" stroke-width="2"/>
+<text x="394" y="120" font-weight="600" font-size="18" fill="#b9c5ff">Keep the key and event subscription</text>
+<rect x="22" y="148" width="796" height="50" rx="11" fill="#242733"/><rect x="34" y="162" width="4" height="22" rx="2" fill="#74e8c6"/>
+<text x="54" y="180" font-weight="500" font-size="18" fill="#f4f5fc">Same app, replacement session</text>
+<path d="M350 173h22m-7-7 7 7-7 7" stroke="#74e8c6" fill="none" stroke-width="2"/>
+<text x="394" y="180" font-weight="600" font-size="18" fill="#74e8c6">Assign a fresh key and ignore old clicks</text>
+<rect x="22" y="208" width="796" height="50" rx="11" fill="#242733"/><rect x="34" y="222" width="4" height="22" rx="2" fill="#b7bccd"/>
+<text x="54" y="240" font-weight="500" font-size="18" fill="#f4f5fc">Player closes</text>
+<path d="M350 233h22m-7-7 7 7-7 7" stroke="#b7bccd" fill="none" stroke-width="2"/>
+<text x="394" y="240" font-weight="600" font-size="18" fill="#b7bccd">Release the subscription</text>
+</g>
+</svg>
