@@ -2,7 +2,7 @@
 //! what the change touched. Between events it sleeps.
 use crate::icons::FACE;
 use crate::jobs::{self, Link, Loader, Msg, StatsAsk};
-use crate::overlay::{in_the_middle, Overlay, Panel, Scene, Shown, Side, Slot};
+use crate::overlay::{in_the_middle, Cover, Overlay, Panel, Scene, Shown, Side, Slot};
 use crate::state::*;
 use crate::surface::{Place, Poke, LEAP};
 use crate::update::Answer;
@@ -11,7 +11,7 @@ use crate::win::{self, Call, Ev};
 use smooth_compose::{Bitmap, Gfx};
 use smooth_core::agents::{Agent, Phase};
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Agents, Config, DiskShows, Edge, Glass, Hide, Island, MotionSpeed, MotionStyle, Seat, Theme};
+use smooth_core::config::{Agents, Config, DiskShows, Glass, Hide, Island, MotionSpeed, MotionStyle, Seat, Theme};
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::tr;
 use smooth_core::release::{Memory, News, Version};
@@ -56,7 +56,8 @@ pub enum Tick {
     Land,
     /// What is being dragged hangs straight again.
     Level,
-    Reveal,
+    /// The pointer has rested at this input window's edge.
+    Reveal(isize),
     /// Is the window on the pointer still wanted there?
     Haul,
     /// Icons of what is being started hop again.
@@ -83,6 +84,41 @@ pub enum Tick {
     TrayClick,
     /// Give a tray app time to take focus or finish exiting.
     TrayMenu,
+}
+
+/// Game Mode can pass a shortcut back to Windows, never take over a disabled one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Shortcuts {
+    win: bool,
+    alt_tab: bool,
+    volume: bool,
+    clips: bool,
+}
+
+impl Shortcuts {
+    fn for_mode(c: &Config, game: bool, trial: bool) -> Self {
+        if trial {
+            return Self::default();
+        }
+        let (g, keep) = (&c.general, &c.games);
+        Self {
+            win: g.win_key && (!game || keep.win_key),
+            alt_tab: g.alt_tab && (!game || keep.alt_tab),
+            volume: g.media_keys && (!game || keep.media_keys),
+            clips: g.clips_key && c.feeds.clipboard && (!game || keep.clips_key),
+        }
+    }
+
+    // A message can still be in the queue when the foreground window changes.
+    fn handles(self, k: keys::Key) -> bool {
+        use keys::Key::*;
+        match k {
+            Win | App(..) | Search | Tray | Quick | Notifications | Sound | Native(..) => self.win,
+            Switch(_) | SwitchKey(_) | SwitchDone => self.alt_tab,
+            VolumeUp | VolumeDown | Mute => self.volume,
+            Clips => self.clips,
+        }
+    }
 }
 
 struct TrayMenu {
@@ -196,8 +232,9 @@ pub struct App {
     tray_menu: Option<TrayMenu>,
     passing: Option<Passing>,
     // The world outside.
-    /// Screens covered by something that is full screen, and those where a window reaches the bar.
-    pub covered: Vec<isize>,
+    /// The fullscreen window identified as a game, while it stays in view.
+    game_window: Option<isize>,
+    /// Screens where a window reaches the bar.
     reached: Vec<isize>,
     /// The screen where the pointer called the bar back.
     pub revealed: Option<isize>,
@@ -307,7 +344,7 @@ impl App {
             passing: None,
             active: false,
             tray_menu: None,
-            covered: vec![],
+            game_window: None,
             reached: vec![],
             revealed: None,
             game: false,
@@ -340,6 +377,7 @@ impl App {
         a.look();
         a.windows();
         a.build()?;
+        a.look_around();
         // take_over reserves space after asking Explorer to hide its bar. Reserving it
         // in build would queue a strip helper per screen ahead of that request.
         a.take_over();
@@ -355,7 +393,7 @@ impl App {
             a.at(t, now);
         }
         a.arrived();
-        if !a.st.cfg.general.welcomed && !run.hands_off {
+        if !a.game && !a.st.cfg.general.welcomed && !run.hands_off {
             a.open(What::Welcome(0), None, None);
         }
         Ok(a)
@@ -487,7 +525,7 @@ impl App {
 
     /// Start and stop whatever costs something, depending on what is on show.
     fn demand(&mut self) {
-        let bar = self.visible && !self.game && self.screens.iter().any(|s| s.side == Side::Here);
+        let bar = self.visible && (!self.game || self.st.cfg.games.live_stats) && self.screens.iter().any(|s| s.side == Side::Here);
         let widget = match self.shown.panel.as_ref().map(|p| &p.what) {
             Some(What::Widget(i)) => Some(*i),
             _ => None,
@@ -526,7 +564,7 @@ impl App {
             self.cancel(Tick::Pill);
             self.at(Tick::Pill, t);
         }
-        let dance = self.visible && !self.game && playing && !self.motion.reduced && self.screens.iter().any(|s| s.has_wave());
+        let dance = self.visible && (!self.game || self.st.cfg.games.music_animation) && playing && !self.motion.reduced && self.screens.iter().any(|s| s.has_wave());
         let player = self.st.track.as_ref().filter(|_| dance).map(|t| t.app.clone());
         if player != self.listening {
             self.listening = player.clone();
@@ -563,7 +601,7 @@ impl App {
                     Some(What::Widget(i)) => Some(*i),
                     _ => None,
                 };
-                let bar = self.visible && !self.game && self.screens.iter().any(|s| s.side == Side::Here);
+                let bar = self.visible && (!self.game || self.st.cfg.games.live_stats) && self.screens.iter().any(|s| s.side == Side::Here);
                 let disk_bar = bar && self.st.cfg.bar.order.contains(&Island::Disk);
                 let ask = StatsAsk {
                     disks: widget == Some(Island::Disk) || disk_bar,
@@ -617,11 +655,16 @@ impl App {
                     self.close(false);
                 }
             }
-            Tick::Reveal => {
-                if let Some(s) = self.screens.iter().find(|s| s.side != Side::Here && !self.covered.contains(&s.m.id) && self.at_edge(s)) {
-                    self.revealed = Some(s.m.id);
-                    self.look_around();
+            Tick::Reveal(input) => {
+                let Some(n) = self.screens.iter().position(|s| s.input == input) else { return };
+                let s = &self.screens[n];
+                if s.side == Side::Here || s.cover.blocks_edge() || !self.at_edge(s) {
+                    return;
                 }
+                let Some(x) = self.along(s) else { return };
+                self.revealed = Some(s.m.id);
+                self.look_around();
+                self.screens[n].touched(&self.st, self.motion, x);
             }
             Tick::Hop => self.hop(),
             Tick::Switcher => self.open_switcher(),
@@ -917,7 +960,11 @@ impl App {
     pub fn message(&mut self, m: Msg) {
         let st = &mut self.st;
         match m {
-            Msg::Key(k) => self.key(k),
+            Msg::Key(k) => {
+                if Shortcuts::for_mode(&st.cfg, self.game, self.run.trial).handles(k) {
+                    self.key(k);
+                }
+            }
             Msg::Players(players) => {
                 st.players = players;
                 self.dirty |= topic::PLAYERS;
@@ -1274,6 +1321,8 @@ impl App {
         self.start_over();
     }
     pub fn start_over(&mut self) {
+        self.timers.retain(|(t, _)| !matches!(t, Tick::Reveal(_)));
+        self.revealed = None;
         (self.shown, self.hover, self.pointer, self.focus, self.switch_cursor) = (Shown::default(), None, None, None, None);
         self.grab = crate::input::Grab::None;
         self.gfx.recover();
@@ -1306,28 +1355,55 @@ impl App {
             self.volume_shown();
         }
     }
-    fn take_keys(&self) {
-        let g = &self.st.cfg.general;
-        let on = !self.run.trial && !self.game;
-        let win_only = !self.run.trial && self.game && g.win_key;
-        keys::WIN_ONLY.store(win_only, Relaxed);
-        keys::WIN.store(on && g.win_key, Relaxed);
-        let alt_tab = !self.run.trial && g.alt_tab;
-        keys::ALT_TAB.store(alt_tab, Relaxed);
-        keys::VOLUME.store(on && g.media_keys, Relaxed);
-        // The list of Windows does the job when ours has nothing to show.
-        let clips = g.clips_key && self.st.cfg.feeds.clipboard;
-        keys::CLIPS.store(on && clips, Relaxed);
-        keys::NOTES.store(on && self.st.cfg.home.notifications, Relaxed);
-        if win_only || alt_tab || on && (g.win_key || g.media_keys || clips) {
+    fn apply_shortcuts(&mut self) {
+        let k = Shortcuts::for_mode(&self.st.cfg, self.game, self.run.trial);
+        keys::WIN_ONLY.store(false, Relaxed);
+        keys::WIN.store(k.win, Relaxed);
+        keys::NOTES.store(k.win && self.st.cfg.home.notifications, Relaxed);
+        keys::ALT_TAB.store(k.alt_tab, Relaxed);
+        keys::VOLUME.store(k.volume, Relaxed);
+        keys::CLIPS.store(k.clips, Relaxed);
+        // The hook can be switching before the first message has reached this thread.
+        if !k.alt_tab {
+            self.end_switch(false);
+        }
+        if k != Shortcuts::default() {
             keys::start(self.link.post(Msg::Key));
         } else {
             keys::stop();
         }
     }
+
+    /// Dismiss previews that were already on screen when the game or a preference changed.
+    fn apply_game_limits(&mut self) {
+        if !self.game {
+            return;
+        }
+        let g = &self.st.cfg.games;
+        if self.st.toast.as_ref().is_some_and(|t| match t.to {
+            To::Update => !g.update_notices,
+            _ => !g.show_notifications,
+        }) {
+            self.st.toast = None;
+        }
+        if !g.media_keys {
+            self.st.volume_until = None;
+        }
+        if !g.show_notifications {
+            self.st.code = None;
+            if self.soft && self.panel() == Some(&What::Code) {
+                self.close(false);
+            }
+        }
+        if !self.st.cfg.games.show_shots {
+            self.drop_shot();
+        }
+        self.dirty |= topic::NOTES | topic::PILL | topic::SOUND;
+    }
+
     /// Hide the taskbar, take the keys: whatever the settings say.
     pub fn take_over(&mut self) {
-        self.take_keys();
+        self.apply_shortcuts();
         let g = &self.st.cfg.general;
         let on = !self.run.trial;
         if on && g.replace_taskbar {
@@ -1443,71 +1519,117 @@ impl App {
         }
     }
 
-    /// Step aside on screens where something covers everything; respect the Start and switcher preferences in games.
+    /// Check the frontmost window of each screen, even when another display has the keyboard.
     pub fn look_around(&mut self) {
         let foreground = wins::foreground();
-        // Start takes focus from the game. Keep checking the window it will return to.
-        let front = if self.game && self.panel().is_some() && self.before != 0 && self.screens.iter().any(|s| s.input == foreground) { self.before } else { foreground };
-        let mut covered: Vec<isize> = vec![];
+        let ours = self.screens.iter().any(|s| s.input == foreground);
+        // Smooth can have the keyboard while the game is still covering its screen.
+        let front = if self.game && ours && self.before != 0 { self.before } else { foreground };
+        let mut full = Vec::new();
+        if let Some(id) = wins::fullscreen(front) {
+            full.push((id, front));
+        }
         self.reached.clear();
         for s in &self.screens {
             let reaches = |w: &wins::Win| !w.minimized && wins::reaches(w.hwnd, s.m.id, s.area(&self.st));
             if self.st.cfg.bar.hide == Hide::Covered && self.st.wins.iter().any(reaches) {
                 self.reached.push(s.m.id);
             }
-            // What is in front on that screen decides, not only what has the keyboard.
-            let top = self.st.wins.iter().find(|w| w.monitor == s.m.id && !w.minimized).map(|w| w.hwnd);
-            if [Some(front), top].into_iter().flatten().any(|h| wins::fullscreen(h) == Some(s.m.id)) {
-                covered.push(s.m.id);
+            if full.iter().any(|&(id, _)| id == s.m.id) {
+                continue;
+            }
+            if let Some(top) = self.st.wins.iter().find(|w| w.monitor == s.m.id && !w.minimized) {
+                if wins::fullscreen(top.hwnd) == Some(s.m.id) {
+                    full.push((s.m.id, top.hwnd));
+                }
             }
         }
-        let front_is_game = !covered.is_empty() && {
-            let exe = self.st.wins.iter().find(|w| w.hwnd == front).map(|w| w.exe.to_lowercase()).unwrap_or_default();
-            let known = exe.contains("\\steamapps\\common\\") || self.st.cfg.games.exes.iter().any(|e| exe.ends_with(&e.to_lowercase())) || wins::listed_game(&exe);
-            wins::fullscreen(front).is_some() && known || wins::game_running()
+        // Opening our own settings or a shortcut panel should not make a game behind it disappear.
+        let focus = if ours && front == foreground { self.st.active } else { front };
+        let enabled = self.st.cfg.games.step_aside && !full.is_empty();
+        let known = enabled && full.iter().any(|&(_, h)| h == focus) && {
+            let exe = self.st.wins.iter().find(|w| w.hwnd == focus).map(|w| w.exe.to_lowercase()).unwrap_or_default();
+            exe.contains("\\steamapps\\common\\") || self.st.cfg.games.exes.iter().any(|e| exe.ends_with(&e.to_lowercase())) || wins::listed_game(&exe)
         };
-        let front_is_shell_overlay = self.game && !front_is_game && wins::shell_overlay(front);
-        let game = step_aside_game(self.st.cfg.games.step_aside, self.game, !covered.is_empty(), front_is_game, front_is_shell_overlay);
+        let other_screen = (self.st.cfg.games.stay_active && front != 0).then(|| wins::monitor_of(front));
+        let still_here = game_still_visible(&full, self.game_window, ours, other_screen);
+        let playing = enabled && (known || still_here || wins::game_running());
+        let native_overlay = self.game && !playing && wins::shell_overlay(foreground);
+        let game = step_aside_game(self.st.cfg.games.step_aside, self.game, !full.is_empty(), playing, native_overlay);
+        let target = game.then(|| game_target(&full, focus, known, self.game_window)).flatten();
+        self.game_window = target.map(|(_, h)| h);
         if game != self.game {
             self.game = game;
-            if game {
-                self.close(false);
-                self.take_keys();
-            } else {
-                self.take_over();
-            }
-            for s in &self.screens {
-                s.vanish(game);
-            }
+            self.apply_shortcuts();
+            self.apply_game_limits();
             self.dirty |= topic::CLOCK;
+        }
+        for n in 0..self.screens.len() {
+            let id = self.screens[n].m.id;
+            let cover = Cover::for_screen(&self.st.cfg.games, game, target.is_some_and(|(m, _)| m == id), full.iter().any(|&(m, _)| m == id));
+            self.update_cover(n, cover, front);
         }
         if let Some(m) = self.revealed {
             // Shown by the pointer at the edge; hidden again once the pointer is elsewhere.
-            let near = !covered.contains(&m) && self.screens.iter().any(|s| s.m.id == m && self.near(s));
-            let busy = self.shown.panel.is_some() || self.shown.menu.is_some() || !matches!(self.grab, crate::input::Grab::None) || self.in_tray_menu();
-            if !near && !busy {
+            let screen = self.screen(m);
+            let busy = self.in_tray_menu()
+                || self.shown.panel.as_ref().is_some_and(|p| p.monitor == m)
+                || self.shown.menu.as_ref().is_some_and(|p| p.monitor == m)
+                || !matches!(self.grab, crate::input::Grab::None) && screen.is_some_and(|s| self.pointer.is_some_and(|p| p.0 == s.input));
+            if screen.is_none_or(|s| s.cover.blocks_edge() || !self.near(s) && !busy) {
                 self.revealed = None;
             } else {
                 self.after(Tick::Look, 400);
             }
         }
-        self.covered = covered;
-        // The settings stay open next to other windows, but not on top of a video.
-        if self.shown.panel.as_ref().is_some_and(|p| matches!(p.what, What::Settings(_)) && wins::fullscreen(front) == Some(p.monitor)) {
-            self.close(false);
-        }
         self.aside();
     }
+
+    /// Close only what was already open on a screen that just yielded to a game.
+    /// A shortcut can still deliberately open a new panel there afterwards.
+    fn update_cover(&mut self, n: usize, cover: Cover, front: isize) {
+        let s = &self.screens[n];
+        if s.cover == cover {
+            return;
+        }
+        let (id, input) = (s.m.id, s.input);
+        let entering = cover.in_game() && !s.cover.in_game();
+        if entering || cover.blocks_edge() {
+            self.cancel(Tick::Reveal(input));
+            if self.revealed == Some(id) {
+                self.revealed = None;
+            }
+        }
+        if entering {
+            if self.hover.is_some_and(|h| h.0 == input) {
+                self.point(n, None);
+            }
+            if self.shown.tip.as_ref().is_some_and(|p| p.monitor == id) {
+                self.shown.tip = None;
+                self.dirty |= topic::VIEW;
+            }
+            if let Some(p) = self.shown.panel.as_ref().filter(|p| p.monitor == id) {
+                match p.what {
+                    What::Switcher => self.end_switch(false),
+                    What::Welcome(_) if front == input => {}
+                    _ => self.close(false),
+                }
+            } else if self.shown.menu.as_ref().is_some_and(|p| p.monitor == id) {
+                self.close_menu();
+            }
+        }
+        self.screens[n].set_cover(&self.st, cover);
+    }
+
     /// Show as much of the bar on each screen as is wanted there.
     pub fn aside(&mut self) {
         for n in 0..self.screens.len() {
             let id = self.screens[n].m.id;
-            let full = self.covered.contains(&id) || self.game && self.covered.is_empty();
-            self.screens[n].keep_off(&self.st, full);
             let s = &self.screens[n];
+            let full = s.cover != Cover::Free;
             let away = full || self.st.cfg.bar.hide == Hide::Always || self.reached.contains(&id);
             // It does not leave from under the pointer, except for something that is full screen.
-            if away && !full && s.side == Side::Here && self.revealed.is_none() && self.near(s) {
+            if away && !full && s.side == Side::Here && !s.bar.is_empty() && self.revealed.is_none() && self.near(s) {
                 self.revealed = Some(id);
                 self.after(Tick::Look, 400);
             }
@@ -1524,7 +1646,7 @@ impl App {
                 revealed: self.revealed == Some(id),
                 used: panel == Some(false) && !shot || panel.is_none() && menu,
                 middle: panel == Some(true) || cargo || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id),
-                news: pointed || shot || self.news(full),
+                news: !self.game && (pointed || shot || self.news(full)),
             });
             if s.side != side {
                 let from = self.along(&self.screens[n]);
@@ -1554,9 +1676,8 @@ impl App {
         }
     }
     /// How far the pointer is from the edge the bar is at, if it is on that screen.
-    pub fn depth(&self, s: &Overlay) -> Option<i32> {
-        let (x, y) = self.pointer();
-        (util::monitor_at(x, y) == s.m.id).then_some(if self.st.cfg.bar.edge == Edge::Bottom { s.m.y + s.m.h - y } else { y - s.m.y })
+    fn depth(&self, s: &Overlay) -> Option<i32> {
+        crate::overlay::edge_depth(&s.m, self.st.cfg.bar.edge, self.pointer())
     }
     /// Where along the bar the pointer is, if it is on that screen.
     fn along(&self, s: &Overlay) -> Option<f32> {
@@ -1564,7 +1685,7 @@ impl App {
         (util::monitor_at(x, y) == s.m.id).then(|| s.point(x - s.m.x, 0).0)
     }
     pub fn at_edge(&self, s: &Overlay) -> bool {
-        self.depth(s).is_some_and(|d| (d as f32) <= (6.0 * s.scale).max(4.0))
+        self.depth(s) == Some(0)
     }
     fn near(&self, s: &Overlay) -> bool {
         self.depth(s).is_some_and(|d| (d as f32) < 80.0 * s.scale)
@@ -1644,11 +1765,6 @@ impl App {
             let button = bar.page.out.spots.iter().find(|b| matches!(&b.act, Act::Toggle(w) if w == target));
             Some(button.map_or(bar.rect, |b| b.r.offset(bar.rect.x, bar.rect.y)))
         });
-        if self.game && matches!(what, What::Start | What::Switcher) {
-            if let Some(screen) = self.screen(monitor) {
-                screen.vanish(false);
-            }
-        }
         let fresh = self.panel() != Some(&what);
         let was = std::mem::take(&mut self.soft);
         self.shown.panel = Some(Panel { what: what.clone(), monitor, from: from.unwrap_or(rect(0.0, 0.0, 0.0, 0.0)) });
@@ -1664,9 +1780,14 @@ impl App {
             self.prepare(&what);
         }
         self.dirty |= topic::VIEW;
-        // A game can keep recentering the pointer until it loses foreground focus.
-        let switcher = what == What::Switcher;
-        if !self.run.hands_off && (!switcher || self.game || wins::fullscreen(wins::foreground()).is_some() || win::cursor_confined()) {
+        if what != What::Switcher || self.game || wins::fullscreen(wins::foreground()).is_some() || win::cursor_confined() {
+            self.focus_monitor(monitor);
+        }
+    }
+
+    pub fn focus_monitor(&mut self, monitor: isize) {
+        let switcher = self.panel() == Some(&What::Switcher);
+        if !self.run.hands_off {
             if let Some(h) = self.screen(monitor).map(|s| s.input) {
                 let front = wins::foreground();
                 if front != h {
@@ -1775,11 +1896,6 @@ impl App {
             }
         }
         self.before = 0;
-        if self.game {
-            if let Some(screen) = self.screen(p.monitor) {
-                screen.vanish(true);
-            }
-        }
     }
     pub fn forget_password(&mut self) {
         self.st.wifi_ask = None;
@@ -1838,6 +1954,9 @@ impl App {
     pub fn quiet(&self) -> bool {
         self.st.cfg.alerts.do_not_disturb || self.st.timer.as_ref().is_some_and(|t| t.focus && t.paused.is_none())
     }
+    fn quiet_banners(&self) -> bool {
+        self.quiet() || self.game && !self.st.cfg.games.show_notifications
+    }
     /// Let the pill say something.
     pub fn toast(&mut self, n: notify::Note) {
         // The same thing said twice: by a program and by the phone, or as a balloon that Windows
@@ -1857,12 +1976,15 @@ impl App {
             if let Some(d) = smooth_core::codes::find(&format!("{}\n{}", n.title, n.body)) {
                 let from = if n.title.is_empty() { n.app.clone() } else { n.title.clone() };
                 self.keep(StashKind::Code { code: d.clone(), from: from.clone() });
+                if self.game && !self.st.cfg.games.show_notifications {
+                    return;
+                }
                 self.st.code = Some(Code { digits: d, from, copied: false, until: Instant::now() + CODE });
                 self.dirty |= topic::PILL;
                 return;
             }
         }
-        if self.st.cfg.alerts.in_pill && !self.quiet() {
+        if self.st.cfg.alerts.in_pill && !self.quiet_banners() {
             self.st.toast = Some(Toast { note: n, until: Instant::now() + secs, to: To::Sender });
             self.dirty |= topic::NOTES;
         }
@@ -1974,7 +2096,7 @@ impl App {
                 }
             }
         }
-        if self.st.cfg.ai.warn && !self.quiet() {
+        if self.st.cfg.ai.warn && !self.quiet_banners() {
             for (name, t, w) in news {
                 let what = crate::views::widgets::window_name(&w);
                 let limit = |used| crate::views::bar::limit(&self.st.cfg.ai, used);
@@ -1999,7 +2121,7 @@ impl App {
         let Some(a) = news.into_iter().max_by_key(|a| (a.phase.waits(), a.phase == Phase::Failed)).cloned() else { return };
         let app = self.st.t3().map_or(String::new(), |a| a.id.clone());
         let looking = !app.is_empty() && self.st.owner.get(&self.st.active) == Some(&app);
-        if looking || self.quiet() {
+        if looking || self.quiet_banners() {
             return;
         }
         let body = [crate::views::bar::doing(a.phase), a.project.as_str()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ");
@@ -2041,6 +2163,9 @@ impl App {
     }
     /// A word about a version; a click on it shows more.
     fn say_update(&mut self, title: &str, body: &str) {
+        if self.game && !self.st.cfg.games.update_notices {
+            return;
+        }
         self.say(title, body);
         if let Some(t) = &mut self.st.toast {
             t.to = To::Update;
@@ -2075,7 +2200,7 @@ impl App {
         // Told once for each version, and not while somebody wants quiet. A later look tells it then.
         let Some(v) = self.st.update.newer().map(|r| r.version) else { return };
         let looking = asked || matches!(self.panel(), Some(What::Update));
-        if (looking || !self.quiet() && !self.game) && self.memory.tell(v) {
+        if (looking || !self.quiet() && (!self.game || self.st.cfg.games.update_notices)) && self.memory.tell(v) {
             let _ = store::save(&crate::update::memory_file(), &self.memory);
             if looking {
                 return;
@@ -2093,11 +2218,15 @@ impl App {
 
     fn timer_done(&mut self) {
         let Some(t) = self.st.timer.take() else { return };
-        unsafe {
-            let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(MB_ICONASTERISK);
+        if !self.game || self.st.cfg.games.timer_sound {
+            unsafe {
+                let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(MB_ICONASTERISK);
+            }
         }
-        let len = smooth_core::i18n::exact(t.total);
-        self.say(if t.focus { tr("Focus is over") } else { tr("Time is up") }, &len);
+        if !self.game || self.st.cfg.games.show_notifications {
+            let len = smooth_core::i18n::exact(t.total);
+            self.say(if t.focus { tr("Focus is over") } else { tr("Time is up") }, &len);
+        }
         self.dirty |= topic::TIMER;
     }
 
@@ -2139,6 +2268,11 @@ impl App {
         if g(&was) != g(&now) {
             self.take_over();
             self.look_around();
+        }
+        if was.games != now.games {
+            self.look_around();
+            self.apply_shortcuts();
+            self.apply_game_limits();
         }
         if !now.alerts.shots || !now.feeds.clipboard {
             self.drop_shot();
@@ -2245,6 +2379,25 @@ fn step_aside_game(enabled: bool, was_game: bool, covered: bool, front_is_game: 
     enabled && (covered && front_is_game || was_game && front_is_shell_overlay)
 }
 
+/// Retain only a previously detected game that still fills its screen. A normal app
+/// taking focus on that screen always releases this override.
+fn game_still_visible(full: &[(isize, isize)], previous: Option<isize>, ours: bool, other_screen: Option<isize>) -> bool {
+    full.iter().any(|&(m, h)| Some(h) == previous && (ours || other_screen.is_some_and(|front| front != 0 && front != m)))
+}
+
+/// Windows' exclusive Direct3D flag has no monitor ID. Prefer a recognised game, then the
+/// same window (even if it changed screens), before falling back to the focused or only window.
+fn game_target(full: &[(isize, isize)], focus: isize, known: bool, previous: Option<isize>) -> Option<(isize, isize)> {
+    let find = |hwnd| full.iter().copied().find(|&(_, h)| h == hwnd);
+    if known {
+        return find(focus);
+    }
+    previous.and_then(find).or_else(|| find(focus)).or(match full {
+        [only] => Some(*only),
+        _ => None,
+    })
+}
+
 /// Start the interface and stay in it until the end.
 pub fn start(run: Run) -> Result<()> {
     unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
@@ -2318,5 +2471,77 @@ mod tests {
         assert!(!power_source_changed(base, Some(bat(80, true, false, false, Some(240)))));
         assert!(!power_source_changed(base, Some(bat(81, true, false, false, None))));
         assert!(!power_source_changed(None, None));
+    }
+}
+
+#[cfg(test)]
+mod game_tests {
+    use super::{game_still_visible, game_target, keys::Key, Config, Shortcuts};
+
+    #[test]
+    fn stay_active_requires_the_same_game_to_remain_fullscreen_on_another_display() {
+        let full = [(1, 100), (2, 200)];
+        assert!(!game_still_visible(&full, Some(100), false, None));
+        assert!(game_still_visible(&full, Some(100), true, None));
+        assert!(game_still_visible(&full, Some(100), false, Some(2)));
+        assert!(!game_still_visible(&full, Some(100), false, Some(1)));
+        assert!(!game_still_visible(&full, None, false, Some(2)));
+        assert!(!game_still_visible(&[(1, 300)], Some(100), false, Some(2)));
+        assert!(!game_still_visible(&[], Some(100), true, Some(2)));
+    }
+
+    #[test]
+    fn game_shortcuts_are_independent_and_restore_on_exit() {
+        let mut c = Config::default();
+        let normal = Shortcuts::for_mode(&c, false, false);
+        assert_eq!(normal, Shortcuts { win: true, alt_tab: true, volume: true, clips: true });
+        assert_eq!(Shortcuts::for_mode(&c, true, false), Shortcuts::default());
+        c.games.media_keys = true;
+        c.games.clips_key = true;
+        let playing = Shortcuts::for_mode(&c, true, false);
+        for key in [Key::Mute, Key::VolumeUp, Key::VolumeDown, Key::Clips] {
+            assert!(playing.handles(key));
+        }
+        for key in [Key::Win, Key::Search, Key::Quick, Key::Notifications, Key::Sound, Key::Native(0x44, false), Key::Tray, Key::App(2, true), Key::Switch(false), Key::SwitchDone, Key::SwitchKey(9)] {
+            assert!(!playing.handles(key));
+            assert!(normal.handles(key));
+        }
+        c.games.media_keys = false;
+        c.games.win_key = true;
+        c.games.alt_tab = true;
+        assert_eq!(Shortcuts::for_mode(&c, true, false), Shortcuts { volume: false, ..normal });
+        assert_eq!(Shortcuts::for_mode(&c, false, false), normal);
+    }
+
+    #[test]
+    fn game_shortcuts_respect_general_settings_privacy_and_trial() {
+        let mut c = Config::default();
+        c.games.win_key = true;
+        c.games.alt_tab = true;
+        c.games.media_keys = true;
+        c.games.clips_key = true;
+        assert_eq!(Shortcuts::for_mode(&c, true, true), Shortcuts::default());
+        c.general.win_key = false;
+        c.general.alt_tab = false;
+        c.general.media_keys = false;
+        assert_eq!(Shortcuts::for_mode(&c, true, false), Shortcuts { clips: true, ..Shortcuts::default() });
+        c.general.clips_key = false;
+        assert_eq!(Shortcuts::for_mode(&c, true, false), Shortcuts::default());
+        c.general.clips_key = true;
+        c.feeds.clipboard = false;
+        assert_eq!(Shortcuts::for_mode(&c, true, false), Shortcuts::default());
+        assert_eq!(Shortcuts::for_mode(&c, false, false), Shortcuts::default());
+    }
+
+    #[test]
+    fn game_does_not_follow_focus_to_a_fullscreen_video() {
+        let screens = [(1, 100), (2, 200)];
+        assert_eq!(game_target(&screens, 200, true, None), Some((2, 200)));
+        assert_eq!(game_target(&screens, 100, false, Some(200)), Some((2, 200)));
+        assert_eq!(game_target(&screens, 100, true, Some(200)), Some((1, 100)));
+        assert_eq!(game_target(&[(3, 200)], 0, false, Some(200)), Some((3, 200)));
+        assert_eq!(game_target(&[(3, 200)], 0, false, None), Some((3, 200)));
+        assert_eq!(game_target(&screens, 0, false, None), None);
+        assert_eq!(game_target(&[], 0, false, Some(200)), None);
     }
 }

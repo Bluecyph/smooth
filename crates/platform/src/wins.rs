@@ -173,6 +173,10 @@ pub fn icon(h: isize) -> Option<Pixels> {
     own.or_else(|| [GCLP_HICON, GCLP_HICONSM].into_iter().find_map(|i| read(of_class(i)))).map(image::trim)
 }
 
+pub fn monitor_of(h: isize) -> isize {
+    unsafe { MonitorFromWindow(hwnd(h), MONITOR_DEFAULTTONEAREST).0 as isize }
+}
+
 pub fn foreground() -> isize {
     unsafe { id(GetForegroundWindow()) }
 }

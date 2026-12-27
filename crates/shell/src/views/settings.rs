@@ -22,6 +22,7 @@ fn page(p: Page) -> (char, &'static str) {
         Page::General => (g::SETTINGS, tr("General")),
         Page::Look => (g::BRUSH, tr("Appearance")),
         Page::Bar => (g::APPS, tr("Bar")),
+        Page::Games => (g::GAME, tr("Game Mode")),
         Page::Home => (g::HOME, tr("Home panel")),
         Page::Search => (g::SEARCH, tr("Start and search")),
         Page::Alerts => (g::BELL, tr("Notifications")),
@@ -43,8 +44,9 @@ pub fn draw(ui: &mut Ui, p: Page) {
     top.cut_left(10.0);
     ui.text(smooth_core::APP, top, 15.0, 600, c.text);
     nav.cut_top(6.0);
+    let step = (nav.h / Page::ALL.len() as f32).min(40.0);
     for x in Page::ALL {
-        let r = nav.cut_top(40.0).inset(0.0, 1.5);
+        let r = nav.cut_top(step).inset(0.0, 1.5);
         let on = x == p;
         let (gl, name) = page(x);
         if on {
@@ -67,7 +69,7 @@ pub fn draw(ui: &mut Ui, p: Page) {
     a.cut_top(8.0);
     // Measure the page by laying it out without painting.
     let h = {
-        let mut l = List { ui, a: rect(0.0, 0.0, a.w, 1e5), dry: true };
+        let mut l = List { ui, a: rect(0.0, 0.0, a.w, 1e5), dry: true, group_top: None };
         rows(&mut l, p);
         1e5 - l.a.h
     };
@@ -76,13 +78,14 @@ pub fn draw(ui: &mut Ui, p: Page) {
 
 pub fn body(ui: &mut Ui, p: Page) {
     let a = ui.p.area();
-    rows(&mut List { ui, a, dry: false }, p);
+    rows(&mut List { ui, a, dry: false, group_top: None }, p);
 }
 
 struct List<'u, 'a, 'p> {
     ui: &'u mut Ui<'a, 'p>,
     a: Rect,
     dry: bool,
+    group_top: Option<f32>,
 }
 
 type Pick<'x> = (&'x str, bool, Change);
@@ -95,7 +98,23 @@ impl List<'_, '_, '_> {
             self.ui.text(s, r.inset(4.0, 0.0), 12.5, 600, self.ui.c.dim);
         }
     }
-    /// Inline controls use the padded content area. A switch uses the entire card.
+    /// One background grows with the visible rows. Only the painted pass registers controls.
+    fn group(&mut self, rows: impl Fn(&mut Self)) {
+        let start = self.a;
+        self.group_top = Some(start.y);
+        let painting = !self.dry;
+        self.dry = true;
+        rows(self);
+        if painting {
+            let height = self.a.y - start.y;
+            self.ui.p.fill(rect(start.x, start.y, start.w, height).inset(0.0, 3.0), ROW_RADIUS, self.ui.c.card);
+            self.a = start;
+            self.dry = false;
+            rows(self);
+        }
+        self.group_top = None;
+    }
+    /// Inline controls use the padded content area. A switch uses only its own row.
     fn row(&mut self, title: &str, sub: &str, ctl: f32) -> Option<Rect> {
         self.card(title, sub, ctl).map(|r| r.inset(ROW_PAD, 0.0))
     }
@@ -105,7 +124,13 @@ impl List<'_, '_, '_> {
             return None;
         }
         let c = self.ui.c;
-        self.ui.p.fill(r, ROW_RADIUS, c.card);
+        if let Some(top) = self.group_top {
+            if r.y > top + 3.0 {
+                self.ui.p.fill(rect(r.x + ROW_PAD, r.y - 3.5, r.w - ROW_PAD * 2.0, 1.0), 0.0, c.line);
+            }
+        } else {
+            self.ui.p.fill(r, ROW_RADIUS, c.card);
+        }
         let q = r.inset(ROW_PAD, 0.0);
         let w = q.w - ctl - 14.0;
         if sub.is_empty() {
@@ -162,11 +187,13 @@ impl List<'_, '_, '_> {
         }
     }
     fn note(&mut self, s: &str) {
-        let w = self.a.w - 8.0;
+        let grouped = self.group_top.is_some();
+        let pad = if grouped { ROW_PAD } else { 4.0 };
+        let w = self.a.w - 2.0 * pad;
         let h = self.ui.p.shared().measure(s, 12.5, 400, Some(w)).1;
-        let r = self.a.cut_top(h + 12.0);
+        let r = self.a.cut_top(h + if grouped { 16.0 } else { 12.0 });
         if !self.dry {
-            self.ui.para(s, rect(r.x + 4.0, r.y + 4.0, w, h), 12.5, self.ui.c.dim);
+            self.ui.para(s, rect(r.x + pad, r.y + if grouped { 0.0 } else { 4.0 }, w, h), 12.5, self.ui.c.dim);
         }
     }
 }
@@ -195,6 +222,102 @@ pub fn island_name(i: Island) -> &'static str {
     }
 }
 
+/// The normal Shortcuts and Privacy preferences always take precedence.
+fn game_shortcuts(l: &mut List) {
+    let cfg = &l.ui.st.cfg;
+    let (g, keys) = (&cfg.games, &cfg.general);
+    type Shortcut = (&'static str, bool, bool, fn(&mut Config));
+    let items: [Shortcut; 4] = [
+        (tr("Windows key"), keys.win_key, g.win_key, |c| c.games.win_key ^= true),
+        ("Alt+Tab", keys.alt_tab, g.alt_tab, |c| c.games.alt_tab ^= true),
+        (tr("Volume keys"), keys.media_keys, g.media_keys, |c| c.games.media_keys ^= true),
+        ("Win+V", keys.clips_key && cfg.feeds.clipboard, g.clips_key, |c| c.games.clips_key ^= true),
+    ];
+    for pair in items.chunks(2) {
+        let row = l.a.cut_top(50.0).inset(0.0, 3.0);
+        if l.dry {
+            continue;
+        }
+        for (&(label, available, on, action), cell) in pair.iter().zip(row.columns(2, 8.0)) {
+            let ui = &mut l.ui;
+            ui.p.fill(cell, ROW_RADIUS, ui.c.card);
+            let mut q = cell.inset(ROW_PAD, 0.0);
+            let right = q.cut_right(46.0);
+            ui.text(label, q, 13.5, 400, ui.c.text);
+            if available {
+                ui.toggle(cell, ROW_PAD, ROW_RADIUS, on, label, Act::Set(Rc::new(action)));
+            } else {
+                ui.p.icon(g::RIGHT, right.center(18.0, 18.0), 13.0, ui.c.dim);
+                let page = if label == "Win+V" && !cfg.feeds.clipboard { Page::Privacy } else { Page::Keys };
+                let s = ui.spot(cell, label, ROW_RADIUS, Act::Open(What::Settings(page)));
+                s.detail = if page == Page::Privacy { tr("Enable clipboard history in Privacy") } else { tr("Enable this in Shortcuts") }.into();
+                s.tip = Some(s.detail.clone());
+            }
+        }
+    }
+}
+
+fn games(l: &mut List) {
+    let cfg = &l.ui.st.cfg;
+    let g = &cfg.games;
+    l.group(|l| {
+        l.toggle(tr("Turn on automatically"), tr("When a recognised full-screen game is active"), g.step_aside, |c| c.games.step_aside ^= true);
+        if !g.step_aside {
+            l.note(tr("Game Mode is off. Your choices below will apply when you turn it on."));
+        }
+    });
+    l.toggle(tr("Stay in Game Mode"), tr("Keep these settings while using another screen if the game stays full screen"), g.stay_active, |c| c.games.stay_active ^= true);
+    l.section(tr("Taskbar"));
+    l.group(|l| {
+        l.pick(
+            tr("Hide the bar"),
+            "",
+            &[
+                (tr("Off"), !g.hide_bar, Rc::new(|c| c.games.hide_bar = false)),
+                (
+                    tr("Game screen"),
+                    g.hide_bar && !g.all_screens,
+                    Rc::new(|c| {
+                        c.games.hide_bar = true;
+                        c.games.all_screens = false;
+                    }),
+                ),
+                (
+                    tr("All screens"),
+                    g.hide_bar && g.all_screens,
+                    Rc::new(|c| {
+                        c.games.hide_bar = true;
+                        c.games.all_screens = true;
+                    }),
+                ),
+            ],
+        );
+        if g.hide_bar {
+            l.toggle(tr("Reveal at the screen edge"), tr("Hold the pointer at the edge to bring back a hidden bar"), g.allow_reveal, |c| c.games.allow_reveal ^= true);
+        } else {
+            l.note(tr("Smooth uses your usual bar visibility settings on the game screen."));
+        }
+    });
+    l.section(tr("Smooth shortcuts"));
+    l.note(tr("Choose which shortcuts Smooth handles during games. Windows handles the rest."));
+    game_shortcuts(l);
+    l.section(tr("Alerts during games"));
+    l.note(tr("These choices apply to Smooth on visible bars. Windows notifications keep their own settings."));
+    l.toggle(tr("Notification banners"), tr("Includes login codes and agent alerts"), g.show_notifications, |c| c.games.show_notifications ^= true);
+    if !cfg.feeds.clipboard {
+        l.button(tr("Screenshot previews"), tr("Enable clipboard history in Privacy"), tr("Privacy"), Act::Open(What::Settings(Page::Privacy)));
+    } else if !cfg.alerts.shots {
+        l.button(tr("Screenshot previews"), tr("Enable screenshots in Notifications"), tr("Notifications"), Act::Open(What::Settings(Page::Alerts)));
+    } else {
+        l.toggle(tr("Screenshot previews"), tr("Your clipboard history settings stay the same"), g.show_shots, |c| c.games.show_shots ^= true);
+    }
+    l.toggle(tr("Update notices"), tr("Show a banner when a new version of Smooth is available"), g.update_notices, |c| c.games.update_notices ^= true);
+    l.toggle(tr("Timer sound"), tr("Timers keep counting even when the sound is off"), g.timer_sound, |c| c.games.timer_sound ^= true);
+    l.section(tr("Live activity"));
+    l.toggle(tr("Live stats"), tr("Refresh CPU, memory, disk and network widgets on the bar"), g.live_stats, |c| c.games.live_stats ^= true);
+    l.toggle(tr("Music visualiser"), tr("Animate the sound bars during playback"), g.music_animation, |c| c.games.music_animation ^= true);
+}
+
 fn rows(l: &mut List, p: Page) {
     let st = l.ui.st;
     let cfg = &st.cfg;
@@ -212,8 +335,9 @@ fn rows(l: &mut List, p: Page) {
             l.section("Windows");
             l.switch(tr("Start with Windows"), "", st.autostart, Act::Autostart(!st.autostart));
             l.toggle(tr("Replace the taskbar"), tr("The Windows taskbar hides while this runs"), cfg.general.replace_taskbar, |c| c.general.replace_taskbar ^= true);
-            l.toggle(tr("Step aside for games"), tr("Hides the bar in full-screen games. Win and Alt+Tab follow your shortcut settings"), cfg.games.step_aside, |c| c.games.step_aside ^= true);
+            l.button(tr("Game Mode"), if cfg.games.step_aside { tr("On") } else { tr("Off") }, tr("Configure"), Act::Open(What::Settings(Page::Games)));
         }
+        Page::Games => games(l),
         Page::Look => {
             l.section(tr("Glass"));
             l.pick(tr("Theme"), "", picks!(cfg.look.theme, look.theme; tr("Dark") => Theme::Dark, tr("Light") => Theme::Light, tr("Like Windows") => Theme::Auto));
@@ -268,6 +392,18 @@ fn rows(l: &mut List, p: Page) {
             }
             if cfg.bar.order.contains(&Island::Disk) {
                 l.pick(tr("On the disk island"), "", picks!(cfg.bar.disk, bar.disk; tr("Free space") => DiskShows::Free, tr("Activity") => DiskShows::Activity));
+            }
+            l.section(tr("Visibility"));
+            l.toggle(tr("Floating panels"), tr("Open panels without moving the icons on the bar"), cfg.bar.floating_panels, |c| c.bar.floating_panels ^= true);
+            l.pick(
+                tr("Hide by itself"),
+                tr("Hold the pointer at the edge to reveal"),
+                picks!(cfg.bar.hide, bar.hide; tr("Never") => Hide::Never, tr("When in the way") => Hide::Covered, tr("Always") => Hide::Always),
+            );
+            match cfg.bar.hide {
+                Hide::Never => l.toggle(tr("Keep space for the bar"), tr("Maximised windows end above it"), cfg.bar.reserve_space, |c| c.bar.reserve_space ^= true),
+                Hide::Covered => l.note(tr("The bar leaves while a window reaches it. The pill still comes out for notifications, codes and the volume.")),
+                Hide::Always => l.note(tr("The pill still comes out for notifications, codes and the volume.")),
             }
             l.section(tr("Apps"));
             l.toggle(tr("Middle-click to close an app"), tr("Closes all its windows instead of opening a new one"), cfg.bar.middle_click_closes, |c| c.bar.middle_click_closes ^= true);

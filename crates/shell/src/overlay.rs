@@ -9,7 +9,7 @@ use crate::win;
 use smooth_compose::parts::{Frame, Lens};
 use smooth_compose::play::{Away, Carrier, Held, Touch};
 use smooth_compose::{Backdrop, Bitmap, Gfx, GlassStyle, Layer, Thumbs};
-use smooth_core::config::{Edge, Island};
+use smooth_core::config::{Edge, Games, Island};
 use smooth_core::{rect, Rect};
 use smooth_motion::Motion;
 use smooth_platform::taskbar::Strip;
@@ -61,8 +61,37 @@ pub fn panel_owner(w: &What) -> Option<Island> {
         _ => None,
     }
 }
+
+/// What has the edge of this display. Normal auto-hide still applies on a free display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cover {
+    Free,
+    Fullscreen,
+    Game { reveal: bool },
+}
 pub fn in_the_middle(w: &What) -> bool {
     matches!(w, What::Settings(_) | What::Welcome(_) | What::Switcher)
+}
+
+impl Cover {
+    pub fn for_screen(g: &Games, playing: bool, game_here: bool, fullscreen: bool) -> Self {
+        // A film on a different display keeps its controls, even with reveal enabled for games.
+        if fullscreen && !(playing && game_here) {
+            Self::Fullscreen
+        } else if playing && g.hide_bar && (game_here || g.all_screens) {
+            Self::Game { reveal: g.allow_reveal }
+        } else {
+            Self::Free
+        }
+    }
+
+    pub fn in_game(self) -> bool {
+        matches!(self, Self::Game { .. })
+    }
+
+    pub fn blocks_edge(self) -> bool {
+        matches!(self, Self::Fullscreen | Self::Game { reveal: false })
+    }
 }
 
 /// How much of the bar a screen shows.
@@ -105,6 +134,21 @@ impl Side {
             Side::Panel | Side::Gone => false,
         }
     }
+}
+
+/// A single physical row, independent of the DPI or the chosen bar size.
+fn edge_row(edge: Edge, height: i32) -> i32 {
+    if edge == Edge::Bottom {
+        height - 1
+    } else {
+        0
+    }
+}
+
+/// Desktop coordinates. A neighbouring display must never count as touching this one.
+pub fn edge_depth(m: &Monitor, edge: Edge, (x, y): (i32, i32)) -> Option<i32> {
+    let (x, y) = (x - m.x, y - m.y);
+    ((0..m.w).contains(&x) && (0..m.h).contains(&y)).then(|| (edge_row(edge, m.h) - y).abs())
 }
 
 #[derive(Default, Clone)]
@@ -172,8 +216,7 @@ pub struct Overlay {
     alone: bool,
     /// What was out of sight goes to its new place unseen.
     unseen: bool,
-    /// Something is full screen here, and the edge belongs to it.
-    kept_off: bool,
+    pub cover: Cover,
     hide_at: Option<Instant>,
 }
 
@@ -234,7 +277,7 @@ impl Overlay {
             side: Side::Here,
             alone: false,
             unseen: false,
-            kept_off: false,
+            cover: Cover::Free,
             hide_at: None,
         };
         win::visible(show, true);
@@ -591,11 +634,9 @@ impl Overlay {
     fn mask(&mut self, st: &State) {
         let k = self.scale;
         let mut v: Vec<_> = vec![];
-        if self.side != Side::Here && !self.kept_off {
-            // A thread at the edge brings the bar back.
-            let strip = (2.0 * k).round().max(2.0) as i32;
-            let y = if st.cfg.bar.edge == Edge::Bottom { self.m.h - strip } else { 0 };
-            v.push((0, y, self.m.w, y + strip, 0));
+        if self.side != Side::Here && !self.cover.blocks_edge() {
+            let y = edge_row(st.cfg.bar.edge, self.m.h);
+            v.push((0, y, self.m.w, y + 1, 0));
         }
         let resting: Vec<Rect> = self.bar.iter().filter(|b| self.side.shows(b.0) && matches!(b.1.what, What::Island(_))).map(|b| self.to_the_edge(st, b.0, b.1.rect)).collect();
         for r in resting {
@@ -765,7 +806,7 @@ impl Overlay {
         if side == Side::Gone {
             // Gone from the screen altogether, so the system can hand it to the video or the game.
             self.hide_at = Some(Instant::now() + time + Duration::from_millis(60));
-            if !self.kept_off {
+            if !self.cover.blocks_edge() {
                 win::raise(self.input);
             }
         } else if was == Side::Gone {
@@ -779,21 +820,21 @@ impl Overlay {
         win::raise(self.show);
         win::raise(self.input);
     }
-    /// Leave the edge to what is full screen: neither the pointer nor clicks end up with us there.
-    pub fn keep_off(&mut self, st: &State, on: bool) {
-        if std::mem::replace(&mut self.kept_off, on) != on {
+    /// The edge can change hands without changing the visible side, e.g. while a game is hidden.
+    pub fn set_cover(&mut self, st: &State, cover: Cover) {
+        let old = std::mem::replace(&mut self.cover, cover);
+        if old.blocks_edge() != cover.blocks_edge() {
             self.mask(st);
+            if !cover.blocks_edge() && self.side != Side::Here {
+                win::raise(self.input);
+            }
         }
     }
-    /// The pointer touches the edge where the bar is hidden: answer at once.
-    pub fn touched(&mut self, st: &State, motion: Motion, x: f32) {
+    /// Play the edge glow only after the bar actually came back.
+    pub fn touched(&self, st: &State, motion: Motion, x: f32) {
         let time = motion.bloom();
-        if time.is_zero() || self.side == Side::Here {
+        if time.is_zero() || self.side != Side::Here {
             return;
-        }
-        if self.side == Side::Gone {
-            self.wake();
-            self.hide_at = Some(Instant::now() + time);
         }
         let _ = self.touch.at(x * self.scale, if st.cfg.bar.edge == Edge::Bottom { self.m.h as f32 } else { 0.0 }, time);
     }
@@ -869,11 +910,6 @@ impl Overlay {
             let _ = s.glass.press(true, None).and_then(|_| s.glass.press(false, motion.bounce()));
         }
     }
-    /// For games: not even the thread at the edge stays.
-    pub fn vanish(&self, gone: bool) {
-        win::visible(self.input, !gone);
-    }
-
     /// Finish what was scheduled. Returns when to look again.
     pub fn tick(&mut self, now: Instant) -> Option<Instant> {
         let mut next: Option<Instant> = None;
@@ -924,7 +960,7 @@ impl Overlay {
         if self.side != Side::Gone {
             win::raise(self.show);
             win::raise(self.input);
-        } else if !self.kept_off {
+        } else if !self.cover.blocks_edge() {
             win::raise(self.input);
         }
     }
@@ -967,6 +1003,51 @@ fn plan_thumbs(list: &[(isize, Rect)], shown: bool, pending_at: Option<Instant>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_hiding_leaves_other_displays_and_video_controls_alone() {
+        let mut g = Games { hide_bar: true, all_screens: false, allow_reveal: false, ..Default::default() };
+        let game = Cover::for_screen(&g, true, true, true);
+        assert!(game.in_game() && game.blocks_edge());
+        assert_eq!(Cover::for_screen(&g, true, false, false), Cover::Free);
+        assert_eq!(Cover::for_screen(&g, true, false, true), Cover::Fullscreen);
+        g.all_screens = true;
+        assert_eq!(Cover::for_screen(&g, true, false, false), game);
+        g.allow_reveal = true;
+        for cover in [Cover::for_screen(&g, true, true, true), Cover::for_screen(&g, true, false, false)] {
+            assert!(cover.in_game() && !cover.blocks_edge());
+        }
+        assert!(Cover::for_screen(&g, true, false, true).blocks_edge());
+        // Without Game Mode, all fullscreen windows have the usual video behaviour.
+        assert_eq!(Cover::for_screen(&g, false, false, true), Cover::Fullscreen);
+        assert_eq!(Cover::for_screen(&g, false, false, false), Cover::Free);
+    }
+
+    #[test]
+    fn game_hide_override_can_change_while_the_game_stays_fullscreen() {
+        let mut g = Games { hide_bar: false, all_screens: true, allow_reveal: false, ..Default::default() };
+        assert_eq!(Cover::for_screen(&g, true, true, true), Cover::Free);
+        assert_eq!(Cover::for_screen(&g, true, false, false), Cover::Free);
+        assert_eq!(Cover::for_screen(&g, true, false, true), Cover::Fullscreen);
+        g.hide_bar = true;
+        assert!(Cover::for_screen(&g, true, true, true).blocks_edge());
+        g.allow_reveal = true;
+        assert!(!Cover::for_screen(&g, true, true, true).blocks_edge());
+        g.allow_reveal = false;
+        assert!(Cover::for_screen(&g, true, true, true).blocks_edge());
+    }
+
+    #[test]
+    fn hidden_bar_requires_the_last_physical_pixel_on_the_right_monitor() {
+        let m = Monitor { id: 2, name: String::new(), x: -1920, y: -1080, w: 1920, h: 1080, scale: 2.0, primary: false };
+        assert_eq!(edge_depth(&m, Edge::Bottom, (-1, -1)), Some(0));
+        assert_eq!(edge_depth(&m, Edge::Bottom, (-1, -2)), Some(1));
+        assert_eq!(edge_depth(&m, Edge::Bottom, (-1, 0)), None);
+        assert_eq!(edge_depth(&m, Edge::Bottom, (0, -1)), None);
+        assert_eq!(edge_depth(&m, Edge::Top, (-1920, -1080)), Some(0));
+        assert_eq!(edge_depth(&m, Edge::Top, (-1920, -1079)), Some(1));
+        assert_eq!(edge_depth(&m, Edge::Top, (-1921, -1080)), None);
+    }
     #[test]
     fn refreshes_do_not_starve_pending_window_previews() {
         let t0 = Instant::now();
