@@ -174,6 +174,7 @@ pub enum Act {
     ShowDesktop,
     CloseWindow(isize),
     Media(os::media::Cmd),
+    Like(os::spotify::Song),
     Timer(i64),
     Focus,
     TimerPause,
@@ -380,6 +381,7 @@ pub struct State {
 
     pub media_hover: Option<MediaHover>,
     pub track: Option<os::media::Track>,
+    pub like: os::spotify::Status,
     pub players: Vec<os::media::Player>,
     pub cover: Option<(Arc<Pixels>, Rc<Bitmap>, Option<Color>)>,
     pub levels: [f32; os::audio::BANDS],
@@ -471,6 +473,7 @@ impl State {
             wanted: Default::default(),
             media_hover: None,
             track: None,
+            like: Default::default(),
             players: vec![],
             cover: None,
             levels: Default::default(),
