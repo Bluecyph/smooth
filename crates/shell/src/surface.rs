@@ -219,6 +219,7 @@ impl Body {
 struct Live {
     sprite: Sprite,
     pic: Option<(ContainerVisual, Layer)>,
+    backdrop: Option<Layer>,
     dot: Option<Frame>,
 }
 
@@ -454,7 +455,7 @@ impl Page {
             let r = px(s.r, k);
             let was = old.remove(&s.key);
             let fresh = was.is_none();
-            let mut live = was.unwrap_or(Live { sprite: s.clone(), pic: None, dot: None });
+            let mut live = was.unwrap_or(Live { sprite: s.clone(), pic: None, backdrop: None, dot: None });
             let q = r.h / 2.0;
             match &s.draw {
                 Drawn::Dot(col) => {
@@ -478,6 +479,27 @@ impl Page {
                         live.pic = Some((holder, l));
                     }
                     let (holder, l) = live.pic.as_ref().unwrap();
+                    if let Some(back) = s.backdrop {
+                        let repaint = live.sprite.backdrop != s.backdrop || live.backdrop.as_ref().is_none_or(Layer::stale);
+                        if live.backdrop.is_none() {
+                            let layer = cx.gfx.layer()?;
+                            holder.Children()?.InsertAtBottom(&layer.visual)?;
+                            live.backdrop = Some(layer);
+                        }
+                        if let Some(layer) = &live.backdrop {
+                            let a = back.bounds(s.r);
+                            if repaint {
+                                layer.paint(a.w, a.h, k * 2.0, |p| back.paint(p, p.area()))?;
+                                layer.stretch()?;
+                                layer.visual.SetSize(Vector2 { X: a.w * k, Y: a.h * k })?;
+                            }
+                            if repaint || changed {
+                                glide(&layer.visual, (r.w - a.w * k) / 2.0, (r.h - a.h * k) / 2.0, None)?;
+                            }
+                        }
+                    } else if let Some(layer) = live.backdrop.take() {
+                        holder.Children()?.Remove(&layer.visual)?;
+                    }
                     if fresh || changed || l.stale() {
                         // Twice the pixels where the picture may grow.
                         let more = if s.magnify { 2.0 } else { 1.0 };

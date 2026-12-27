@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use windows::core::Result;
 use windows::Win32::System::WinRT::*;
 
-/// `what out.png [light] [en|pl|ru|…] [scale=1.5] [wall=picture.jpg] [accent=#rrggbb]`
+/// `what out.png [light] [en|pl|ru|…] [full] [scale=1.5] [wall=picture.jpg] [accent=#rrggbb]`
 /// With an accent the picture is used as it is, so that several views can be put back into one scene.
 pub fn run(args: &[String]) -> Result<()> {
     unsafe {
@@ -40,6 +40,23 @@ pub fn run(args: &[String]) -> Result<()> {
         gfx.shared.set_locale(smooth_core::i18n::tag());
         let scale: f32 = val("scale").and_then(|s| s.parse().ok()).unwrap_or(1.0);
         let mut st = demo(!has("light"), val("wall"), val("accent").and_then(Color::parse));
+        if let Some(style) = val("indicator") {
+            use smooth_core::config::AppIndicator;
+            st.cfg.bar.app_indicator = match style {
+                "dots" => AppIndicator::Dots,
+                "glow" => AppIndicator::Glow,
+                "tile" => AppIndicator::Tile,
+                _ => AppIndicator::default(),
+            };
+        }
+        if let Some(color) = val("glow") {
+            use smooth_core::config::GlowColor;
+            st.cfg.bar.glow_color = match color {
+                "inverted" => GlowColor::Inverted,
+                "icon" => GlowColor::Icon,
+                _ => GlowColor::BarAccent,
+            };
+        }
         let name = args.first().map_or("bar", |s| s.as_str());
         if name == "layers" {
             let dir = std::path::PathBuf::from(args.get(1).map_or(".", |s| s.as_str()));
@@ -65,10 +82,11 @@ pub fn run(args: &[String]) -> Result<()> {
             std::process::exit(2);
         };
         let out = args.get(1).cloned().unwrap_or("out.png".into());
-        // The first pass finds out which pictures are needed.
+        // The first pass also measures the scrollable body for full settings previews.
+        let mut extra = 0.0;
         for _ in 0..2 {
             gfx.shared.cut();
-            let (w, h, px) = paint(&gfx, &st, &list, scale)?;
+            let (w, h, px) = paint(&gfx, &st, &list, scale, has("full").then_some(&mut extra))?;
             let wanted: Vec<String> = st.wanted.borrow_mut().drain().collect();
             for k in wanted {
                 let i = crate::icons::load(&k, None).map(|p| Bitmap::new(p.w, p.h, p.bgra));
@@ -351,11 +369,17 @@ fn layers(gfx: &Rc<Gfx>, demo: impl Fn() -> State, mut icons: std::collections::
             }
             let mut sprites = vec![];
             for (i, s) in out.sprites.iter().enumerate() {
-                let (w, h) = ((s.r.w * scale * 1.5).ceil() as u32, (s.r.h * scale * 1.5).ceil() as u32);
-                let bgra = gfx.offscreen(w, h, scale * 1.5, |p| draw_sprite(p, &st.pal, &s.draw, p.area()))?;
+                let bounds = s.backdrop.map_or(s.r, |b| b.bounds(s.r));
+                let (w, h) = ((bounds.w * scale * 1.5).ceil() as u32, (bounds.h * scale * 1.5).ceil() as u32);
+                let bgra = gfx.offscreen(w, h, scale * 1.5, |p| {
+                    if let Some(back) = s.backdrop {
+                        back.paint(p, p.area());
+                    }
+                    draw_sprite(p, &st.pal, &s.draw, p.area().center(s.r.w, s.r.h))
+                })?;
                 let name = file(&format!("-{i}"));
                 os::image::save_png(&dir.join(&name), &Pixels { w, h, bgra })?;
-                sprites.push(serde_json::json!({ "key": s.key, "at": four(s.r), "file": name }));
+                sprites.push(serde_json::json!({ "key": s.key, "at": four(bounds), "file": name }));
             }
             let view = serde_json::json!({
                 "file": file(""), "at": four(r), "radius": views::radius(&what, r.h), "sprites": sprites,
@@ -414,6 +438,9 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
             p.stroke(r, q, 2.0, st.pal.accent);
         }
         for s in &out.sprites {
+            if let Some(back) = s.backdrop {
+                back.paint(p, back.bounds(s.r));
+            }
             draw_sprite(p, &st.pal, &s.draw, s.r);
         }
         if let Some((r, c)) = out.wave {
@@ -449,14 +476,14 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
     });
     out
 }
-fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u32, Vec<u8>)> {
+fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32, extra: Option<&mut f32>) -> Result<(u32, u32, Vec<u8>)> {
     let sh = &gfx.shared;
     let mut ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
     let (w, h) = match list.first() {
         None => (1920.0, 130.0),
         Some(x) => {
             let s = views::size(st, sh, ctx, x);
-            (s.0 + 80.0, s.1 + 80.0)
+            (s.0 + 80.0, s.1 + 80.0 + extra.as_deref().copied().unwrap_or_default())
         }
     };
     let (pw, ph) = ((w * scale) as u32, (h * scale) as u32);
@@ -478,7 +505,10 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u
             Some(x) => {
                 let r = rect(40.0, 40.0, w - 80.0, h - 80.0);
                 glass(p, st, r, views::radius(x, r.h));
-                view(p, st, ctx, x, r);
+                let out = view(p, st, ctx, x, r);
+                if let (Some(extra), What::Settings(_), Some((viewport, height))) = (extra, x, out.body) {
+                    *extra += (height - viewport.h).max(0.0);
+                }
             }
         }
     })?;

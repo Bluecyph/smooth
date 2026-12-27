@@ -5,7 +5,7 @@ use smooth_compose::painter::Shared;
 use smooth_compose::Align;
 use smooth_core::agents::Phase;
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Ai, Count, Detail, DiskShows, Island};
+use smooth_core::config::{Ai, AppIndicator, Count, Detail, DiskShows, GlowColor, Island};
 use smooth_core::date::{countdown, minutes, Date};
 use smooth_core::feeds::Sky;
 use smooth_core::i18n::{plural, span, tr, weekday_short};
@@ -14,6 +14,7 @@ use smooth_core::{rect, Rect};
 pub const H: f32 = 40.0;
 pub const PILL_H: f32 = 46.0;
 pub const SLOT: f32 = 42.0;
+pub const APP_PAD: f32 = 5.0;
 /// The sprite of the mark, among those of the apps.
 const START: &str = "start:";
 /// The picture of a screenshot in the pill.
@@ -456,13 +457,90 @@ pub fn level_color(c: &Palette, level: u8) -> Color {
     }
 }
 
+#[derive(Default)]
+struct Indicator {
+    backdrop: Option<AppBackdrop>,
+    mark: Option<(Rect, Color)>,
+}
+
+fn indicator_color(style: AppIndicator, mode: GlowColor, c: &Palette, sample: impl FnOnce() -> Option<Color>) -> Color {
+    // Read the current palette on each repaint so a theme change reaches
+    // all open apps immediately, without scanning or retinting their icons.
+    if style == AppIndicator::Dots || (style == AppIndicator::Glow && mode == GlowColor::BarAccent) {
+        return c.accent;
+    }
+    sample().map_or(c.accent, |mut color| {
+        // Invert before adjusting brightness for the glass, so the glow
+        // contrasts with both the icon and the bar on either theme.
+        if style == AppIndicator::Glow && mode == GlowColor::Inverted {
+            color = Color { r: 1.0 - color.r, g: 1.0 - color.g, b: 1.0 - color.b, a: 1.0 };
+        }
+        let (h, s, l) = color.hsl();
+        if s < 0.06 {
+            return if style == AppIndicator::Glow { Color::from_hsl(0.0, 0.0, if c.dark { l.max(0.48) } else { l.min(0.52) }) } else { c.accent };
+        }
+        Color::from_hsl(h, s.max(0.72), if c.dark { l.clamp(0.57, 0.68) } else { 0.42 })
+    })
+}
+
+/// Use the window list for this monitor. A pin alone never lights up.
+fn indicator(style: AppIndicator, c: &Palette, slot: Rect, ink: Color, windows: usize, active: bool, alert: bool) -> Indicator {
+    if windows == 0 {
+        return Indicator::default();
+    }
+    let backdrop = match style {
+        AppIndicator::Glow => Some(AppBackdrop::Glow(ink.alpha(if active { 1.0 } else { 0.72 }))),
+        AppIndicator::Tile => Some(AppBackdrop::Tile(ink, active)),
+        _ => None,
+    };
+    let mark = if style == AppIndicator::Dots || style == AppIndicator::Line || active || alert || windows > 1 {
+        let w = match (style, active, windows > 1) {
+            (AppIndicator::Line, true, _) => 25.0,
+            (AppIndicator::Line, _, true) => 18.0,
+            (AppIndicator::Line, ..) => 12.0,
+            (_, true, _) => 16.0,
+            (_, _, true) => 9.0,
+            _ if alert => 7.0,
+            _ => 4.0,
+        };
+        let color = match (alert, style, active) {
+            (true, ..) => c.warn,
+            (_, AppIndicator::Dots, true) => c.accent,
+            (_, AppIndicator::Dots, false) => c.faint,
+            (_, _, true) => ink.mix(c.text, 0.25),
+            _ => ink,
+        };
+        let h = if style == AppIndicator::Dots { 3.4 } else { 2.6 };
+        Some((rect(slot.cx() - w / 2.0, slot.bottom() - h - 1.5, w, h), color))
+    } else {
+        None
+    };
+    Indicator { backdrop, mark }
+}
+
+pub(super) fn indicator_sample(ui: &Ui, slot: Rect) {
+    let style = ui.st.cfg.bar.app_indicator;
+    let icon = slot.center(20.0, 20.0).offset(0.0, -1.0);
+    let example = smooth_core::color::rgb(0xf4b340);
+    let ink = indicator_color(style, ui.st.cfg.bar.glow_color, &ui.c, || Some(example));
+    let sample = indicator(style, &ui.c, slot, ink, 1, false, false);
+    if let Some(back) = sample.backdrop {
+        back.paint(ui.p, back.bounds(icon));
+    }
+    ui.p.fill(icon, 5.0, example);
+    ui.p.icon(g::FOLDER, icon, 13.0, Color::BLACK.alpha(0.82));
+    if let Some((r, col)) = sample.mark {
+        ui.p.fill(r, r.h / 2.0, col);
+    }
+}
+
 fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
     let c = f.c;
     let icon = st.cfg.bar.icon_size;
-    f.gap(5.0);
+    f.gap(APP_PAD);
     f.add(SLOT, |ui, r| {
         let a = r.center(36.0, 32.0);
-        ui.out.sprites.push(Sprite { key: START.into(), r: a.center(icon, icon), draw: Drawn::Mark, magnify: true });
+        ui.out.sprites.push(Sprite { key: START.into(), r: a.center(icon, icon), draw: Drawn::Mark, backdrop: None, magnify: true });
         let s = ui.spot(a, tr("Start"), 11.0, Act::Toggle(What::Start));
         s.alt = Act::Open(What::Menu(Menu::Power));
         s.pic = Some(START.into());
@@ -486,23 +564,15 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
                 Some(b) => Drawn::Icon(b, 1.0),
                 None => Drawn::Letter(name),
             };
-            ui.out.sprites.push(Sprite { key: t.id.clone(), r: icon, draw, magnify: true });
-            if !t.windows.is_empty() {
-                let w = if on {
-                    16.0
-                } else if t.windows.len() > 1 {
-                    9.0
-                } else {
-                    4.0
-                };
-                let col = if alert {
-                    c.warn
-                } else if on {
-                    c.accent
-                } else {
-                    c.faint
-                };
-                ui.out.sprites.push(Sprite { key: format!("dot:{}", t.id), r: rect(r.cx() - w / 2.0, r.bottom() - 6.0, w, 3.4), draw: Drawn::Dot(col), magnify: false });
+            let style = st.cfg.bar.app_indicator;
+            let ink = indicator_color(style, st.cfg.bar.glow_color, &c, || match &draw {
+                Drawn::Icon(bitmap, _) if !t.windows.is_empty() => bitmap.icon_tint(),
+                _ => None,
+            });
+            let light = indicator(style, &c, r, ink, t.windows.len(), on, alert);
+            ui.out.sprites.push(Sprite { key: t.id.clone(), r: icon, draw, backdrop: light.backdrop, magnify: true });
+            if let Some((r, col)) = light.mark {
+                ui.out.sprites.push(Sprite { key: format!("dot:{}", t.id), r, draw: Drawn::Dot(col), backdrop: None, magnify: false });
             }
         });
     }
@@ -513,7 +583,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             ui.spot(r.center(36.0, 32.0), tr("More apps"), 11.0, Act::Toggle(What::Widget(Island::Apps)));
         });
     }
-    f.gap(5.0);
+    f.gap(APP_PAD);
 }
 
 /// What an agent is up to.
@@ -771,6 +841,87 @@ pub fn code(ui: &mut Ui) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn indicators_distinguish_pins_running_apps_and_attention() {
+        let slot = rect(5.0, 0.0, SLOT, H);
+        for dark in [true, false] {
+            let c = Palette::new(dark, smooth_core::color::rgb(0x5080ff), 0.6);
+            for &style in AppIndicator::ALL {
+                let state = |n, active, alert| indicator(style, &c, slot, c.accent, n, active, alert);
+                let pin = state(0, false, true);
+                assert!(pin.mark.is_none() && pin.backdrop.is_none());
+                let running = state(1, false, false);
+                assert!(running.mark.is_some() || running.backdrop.is_some());
+                let focused = state(1, true, false).mark.unwrap();
+                let group = state(2, false, false).mark.unwrap();
+                assert!(focused.0.w > group.0.w);
+                assert_eq!(state(1, false, true).mark.unwrap().1, c.warn);
+                assert_eq!(focused.0.cx(), slot.cx());
+                assert!(focused.0.bottom() < slot.bottom());
+                assert_eq!(running.backdrop.is_some(), matches!(style, AppIndicator::Glow | AppIndicator::Tile));
+            }
+        }
+    }
+
+    #[test]
+    fn line_never_paints_a_backdrop() {
+        let slot = rect(5.0, 0.0, SLOT, H);
+        for dark in [true, false] {
+            let c = Palette::new(dark, smooth_core::color::rgb(0x5080ff), 0.6);
+            for windows in 0..=2 {
+                for active in [false, true] {
+                    for alert in [false, true] {
+                        let line = indicator(AppIndicator::Line, &c, slot, c.accent, windows, active, alert);
+                        assert!(line.backdrop.is_none());
+                        assert_eq!(line.mark.is_some(), windows > 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bar_glow_follows_the_palette_without_sampling_the_icon() {
+        use smooth_core::color::rgb;
+        for dark in [false, true] {
+            for accent in [rgb(0xe47550), rgb(0x6291ff)] {
+                let c = Palette::new(dark, accent, 0.6);
+                let ink = indicator_color(AppIndicator::Glow, GlowColor::BarAccent, &c, || panic!("unexpected icon access"));
+                assert_eq!(ink, c.accent);
+                let icon = indicator_color(AppIndicator::Glow, GlowColor::Icon, &c, || Some(rgb(0x24c378)));
+                assert!(icon.g > icon.r && icon.g > icon.b);
+            }
+        }
+    }
+
+    #[test]
+    fn glow_inverts_the_icon_hue_and_keeps_the_other_styles_unchanged() {
+        use smooth_core::color::rgb;
+        let c = Palette::new(true, rgb(0x5080ff), 0.6);
+        let glow = |tint, active| {
+            let ink = indicator_color(AppIndicator::Glow, GlowColor::Inverted, &c, || tint);
+            let back = indicator(AppIndicator::Glow, &c, rect(0.0, 0.0, SLOT, H), ink, 1, active, false).backdrop;
+            let Some(AppBackdrop::Glow(color)) = back else { panic!("missing glow") };
+            color
+        };
+        let cyan = glow(Some(rgb(0xff1410)), false);
+        assert!(cyan.r < cyan.b && cyan.r < cyan.g);
+        assert!(cyan.a < glow(Some(rgb(0xff1410)), true).a);
+        let blue = rgb(0x167aff);
+        let orange = glow(Some(blue), false);
+        assert!(orange.r > orange.g && orange.g > orange.b);
+        assert!(((orange.hsl().0 - blue.hsl().0).abs() - 180.0).abs() < 0.01);
+        let neutral = glow(Some(Color::BLACK), true);
+        assert_eq!(neutral, Color::WHITE);
+        assert!(glow(Some(Color::WHITE), true).luminance() < neutral.luminance());
+        let ink = indicator_color(AppIndicator::Line, GlowColor::Inverted, &c, || Some(blue));
+        let (_, line) = indicator(AppIndicator::Line, &c, rect(0.0, 0.0, SLOT, H), ink, 1, false, false).mark.unwrap();
+        assert!(line.b > line.r);
+        assert_eq!(glow(None, true), c.accent);
+    }
+
     #[test]
     fn show_desktop_is_a_button_without_a_panel() {
         use super::*;

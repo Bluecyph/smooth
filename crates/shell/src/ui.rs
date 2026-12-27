@@ -130,8 +130,35 @@ pub struct Sprite {
     pub key: String,
     pub r: Rect,
     pub draw: Drawn,
+    pub backdrop: Option<AppBackdrop>,
     /// Grows when the pointer comes near.
     pub magnify: bool,
+}
+
+/// Kept behind the icon in the same moving container. The icon's own
+/// bounds remain the pivot for magnification, clicking and dragging.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AppBackdrop {
+    Glow(Color),
+    Tile(Color, bool),
+}
+impl AppBackdrop {
+    pub fn bounds(self, icon: Rect) -> Rect {
+        match self {
+            Self::Glow(_) => icon.center(42.0, 38.0),
+            Self::Tile(..) => icon.center(37.0, 34.0),
+        }
+    }
+    pub fn paint(self, p: &Painter, r: Rect) {
+        match self {
+            Self::Glow(color) => p.glow(r, color),
+            Self::Tile(color, active) => {
+                let radius = r.h * 0.30;
+                p.fill(r, radius, color.alpha(if active { 0.38 } else { 0.18 }));
+                p.stroke(r, radius, if active { 1.5 } else { 1.0 }, color.alpha(if active { 0.95 } else { 0.46 }));
+            }
+        }
+    }
 }
 #[derive(Clone)]
 pub enum Drawn {

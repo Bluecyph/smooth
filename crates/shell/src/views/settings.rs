@@ -195,6 +195,34 @@ pub fn island_name(i: Island) -> &'static str {
     }
 }
 
+fn app_indicators(l: &mut List) {
+    let title = tr("Running apps");
+    l.section(title);
+    let area = l.a.cut_top(60.0).inset(0.0, 3.0);
+    if l.dry {
+        return;
+    }
+    let ui = &mut l.ui;
+    let c = ui.c;
+    let choices = [(tr("Line"), AppIndicator::Line), (tr("Dots"), AppIndicator::Dots), (tr("Glow"), AppIndicator::Glow), (tr("Tile"), AppIndicator::Tile)];
+    for ((label, style), cell) in choices.into_iter().zip(area.columns(choices.len(), 7.0)) {
+        let on = ui.st.cfg.bar.app_indicator == style;
+        ui.p.fill(cell, ROW_RADIUS, if on { c.accent.alpha(0.14) } else { c.card });
+        if on {
+            ui.p.stroke(cell, ROW_RADIUS, 1.5, c.accent);
+            let mut q = cell.inset(9.0, 0.0);
+            super::bar::indicator_sample(ui, q.cut_left(42.0).center(42.0, 40.0));
+            q.cut_left(7.0);
+            ui.text(label, q, 13.0, 600, c.text);
+        } else {
+            ui.center(label, cell, 13.0, 400, c.dim);
+        }
+        let spot = ui.spot(cell, label, ROW_RADIUS, Act::Set(Rc::new(move |c| c.bar.app_indicator = style)));
+        spot.role = Role::Radio(on);
+        spot.detail = title.into();
+    }
+}
+
 fn rows(l: &mut List, p: Page) {
     let st = l.ui.st;
     let cfg = &st.cfg;
@@ -268,6 +296,14 @@ fn rows(l: &mut List, p: Page) {
             }
             if cfg.bar.order.contains(&Island::Disk) {
                 l.pick(tr("On the disk island"), "", picks!(cfg.bar.disk, bar.disk; tr("Free space") => DiskShows::Free, tr("Activity") => DiskShows::Activity));
+            }
+            app_indicators(l);
+            if cfg.bar.app_indicator == AppIndicator::Glow {
+                l.pick(
+                    tr("Glow colour"),
+                    "",
+                    picks!(cfg.bar.glow_color, bar.glow_color; tr("Bar accent") => GlowColor::BarAccent, tr("Icon") => GlowColor::Icon, tr("Inverted") => GlowColor::Inverted),
+                );
             }
             l.section(tr("Apps"));
             l.toggle(tr("Middle-click to close an app"), tr("Closes all its windows instead of opening a new one"), cfg.bar.middle_click_closes, |c| c.bar.middle_click_closes ^= true);
