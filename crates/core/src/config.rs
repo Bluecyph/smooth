@@ -19,7 +19,8 @@ choice!(Edge { Bottom, Top });
 choice!(
     /// Which open apps the bar of a screen shows, when there is one on every screen. `MainAndOwn`: all of them on the
     /// main one, elsewhere those with a window there. `Own`: on each those with a window there; pins stay on the main one.
-    AppsOn { Everywhere, MainAndOwn, Own }
+    /// Windows follows Explorer's current preference without writing it back.
+    AppsOn { Windows, Everywhere, MainAndOwn, Own }
 );
 choice!(
     /// When the bar leaves by itself.
@@ -343,7 +344,7 @@ impl Default for Bar {
             edge: Edge::Bottom,
             order: vec![Disk, Memory, Cpu, Status, Pill, Apps, Ai],
             all_screens: true,
-            apps_on: AppsOn::Everywhere,
+            apps_on: AppsOn::Windows,
             floating_panels: false,
             hide: Hide::Never,
             reserve_space: true,

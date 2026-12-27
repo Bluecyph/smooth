@@ -11,12 +11,24 @@ use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 fn note() -> PathBuf {
     data_dir().join("taskbar.txt")
+}
+
+/// Explorer's multi-monitor button layout. Read the live DWORD or the string
+/// representation used by the Windows Settings catalog, without changing either.
+pub fn app_button_mode() -> Option<u32> {
+    const ADVANCED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+    const MODE: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\MMTaskbarMode";
+    crate::util::reg_u32(HKEY_CURRENT_USER, ADVANCED, "MMTaskbarMode").or_else(|| {
+        let names = ["SystemSettings_DesktopTaskbar_MultiMonTaskbarMode", "SystemSettings_Taskbar_MultiMonTaskbarMode"];
+        names.iter().find_map(|key| crate::util::reg_text(HKEY_CURRENT_USER, MODE, key)?.parse().ok())
+    })
 }
 
 /// Explorer's taskbars. The tray host of this app has the same class name and must not be touched.
