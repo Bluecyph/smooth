@@ -877,7 +877,7 @@ impl App {
         let had = self.open_windows(id);
         self.starting.retain(|s| s.0 != id);
         // An app that is open already may only come to the front.
-        self.starting.push((id.into(), had, if had > 0 { 2 } else { 8 }));
+        self.starting.push((id.into(), had, if had > 0 || smooth_platform::apps::website_name(id).is_some() { 2 } else { 8 }));
         self.later(Tick::Hop, 0);
     }
     fn open_windows(&self, id: &str) -> usize {

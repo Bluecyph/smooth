@@ -558,6 +558,9 @@ impl State {
         app.or_else(|| self.apps.iter().find(|a| !name.is_empty() && a.name == *name)).map_or(id, |a| &a.id).clone()
     }
     pub fn app_name(&self, id: &str) -> String {
+        if let Some(site) = os::apps::website_name(id) {
+            return site.to_owned();
+        }
         if let Some(a) = self.app(id) {
             return a.name.clone();
         }

@@ -26,7 +26,7 @@ pub fn load(key: &str, window: Option<isize>) -> Option<Pixels> {
     if let Some(p) = key.strip_prefix(FACE) {
         return image::load(p, 128).ok();
     }
-    if key.starts_with("tray:") || key.is_empty() {
+    if key.starts_with("tray:") || key.is_empty() || apps::website_name(key).is_some() {
         return None;
     }
     let ext = std::path::Path::new(key).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
