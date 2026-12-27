@@ -28,6 +28,8 @@ pub enum Msg {
     Players(Vec<os::media::Player>),
     Levels([f32; os::audio::BANDS]),
     Sound(os::audio::Sound),
+    MicFailed(()),
+    Voice(os::voice::Update),
     Net(os::net::Net),
     Screens(Vec<os::power::Screen>),
     PowerFailed(()),

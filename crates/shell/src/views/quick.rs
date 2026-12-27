@@ -10,6 +10,17 @@ use std::rc::Rc;
 const W: f32 = 384.0;
 const PAD: f32 = 16.0;
 const TRAY_COLS: usize = 8;
+const SOUND_TABS: f32 = 40.0;
+const MIC_NOTE: f32 = 44.0;
+const MIC_ROW: f32 = 56.0;
+
+fn sound_height(st: &State, q: Quick) -> f32 {
+    if q == Quick::Inputs {
+        MIC_NOTE + st.sound.inputs.len().max(1) as f32 * MIC_ROW
+    } else {
+        28.0 + st.sound.devices.len() as f32 * 44.0 + 44.0 + session_height(st)
+    }
+}
 
 fn tray(st: &State) -> Vec<usize> {
     st.tray.iter().enumerate().filter(|(_, i)| i.available()).map(|(i, _)| i).collect()
@@ -59,7 +70,7 @@ pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
         }
         Quick::Wifi | Quick::Bluetooth => 440.0,
         Quick::Tray => (PAD * 2.0 + 48.0 + tray(st).len().max(1) as f32 * 46.0).min(500.0),
-        Quick::Sound => (PAD * 2.0 + 48.0 + 28.0 + st.sound.devices.len() as f32 * 44.0 + 44.0 + session_height(st)).min(620.0),
+        Quick::Sound | Quick::Inputs => (PAD * 2.0 + 48.0 + SOUND_TABS + 8.0 + sound_height(st, q)).min(620.0),
         Quick::Power => PAD * 2.0 + 48.0 + if st.battery.is_some() { 76.0 } else { 0.0 } + if st.mode.is_some() { 28.0 + 40.0 + 12.0 } else { 0.0 } + 28.0 + st.plans.len() as f32 * 42.0 + 44.0,
     };
     (W, h.min(ctx.h - 24.0))
@@ -81,11 +92,14 @@ pub fn draw(ui: &mut Ui, q: Quick) {
         }
         Quick::Wifi => wifi(ui, a),
         Quick::Bluetooth => bluetooth(ui, a),
-        Quick::Sound => {
+        Quick::Sound | Quick::Inputs => {
             let mut a = a;
             head(ui, &mut a, tr("Sound"), None);
-            let st = ui.st;
-            ui.out.body = Some((a, 28.0 + st.sound.devices.len() as f32 * 44.0 + 44.0 + session_height(st)));
+            // Keep both lists one click away even with many virtual audio devices.
+            let tab = |label: &str, page| (label.to_string(), q == page, if q == page { Act::None } else { Act::Open(What::Quick(page)) });
+            ui.segments(a.cut_top(SOUND_TABS), &[tab(tr("Playback"), Quick::Sound), tab(tr("Windows microphones"), Quick::Inputs)]);
+            a.cut_top(8.0);
+            ui.out.body = Some((a, sound_height(ui.st, q)));
         }
         Quick::Power => power(ui, a),
     }
@@ -194,6 +208,7 @@ fn main(ui: &mut Ui, mut a: Rect) {
     }
     let mut volume = a.cut_top(38.0);
     let button = volume.cut_right(38.0);
+    super::bar::inputs_button(ui, volume.cut_right(36.0), Act::Open(What::Quick(Quick::Inputs)));
     volume.cut_right(6.0);
     ui.slider(volume, if st.sound.muted { 0.0 } else { st.sound.volume }, Some(volume_glyph(st)), tr("Volume"), Slide::Volume);
     a.cut_top(10.0);
@@ -230,12 +245,19 @@ fn main(ui: &mut Ui, mut a: Rect) {
     ui.icon_button(foot.cut_right(36.0), g::POWER, tr("Power"), Act::Open(What::Menu(Menu::Power)));
     ui.icon_button(foot.cut_right(36.0), g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General)));
     ui.icon_button(foot.cut_right(36.0), g::LOCK, tr("Lock"), Act::Session(Session::Lock));
+    if let Some(call) = st.discord.filter(|_| st.cfg.bar.call_controls) {
+        super::bar::voice_controls(ui, foot.cut_left(96.0).center(96.0, 32.0), call);
+        foot.cut_left(4.0);
+    }
+    if let Some(i) = st.fluxer_tray(false) {
+        super::bar::fluxer_button(ui, foot.cut_left(32.0), i);
+    }
     if let Some(b) = &st.battery {
         ui.p.icon(battery_glyph(b), foot.cut_left(24.0), 18.0, c.text);
         foot.cut_left(6.0);
         let left = b.minutes.map(|m| format!(" · {}", smooth_core::i18n::span(m as i64 * 60))).unwrap_or_default();
         ui.text(&(smooth_core::i18n::percent(b.percent) + &left), foot, 12.5, 400, c.dim);
-    } else if let Some(m) = st.in_use.microphone.first() {
+    } else if let Some(m) = st.in_use.microphone.first().filter(|_| st.discord.is_none()) {
         ui.p.icon(g::MIC, foot.cut_left(20.0), 14.0, c.warn);
         foot.cut_left(6.0);
         ui.text(&tr("{} is listening").replace("{}", &st.app_name(m)), foot, 12.5, 400, c.dim);
@@ -436,8 +458,58 @@ pub fn body(ui: &mut Ui, q: Quick) {
             a.cut_top(4.0);
             sessions(ui, a);
         }
+        Quick::Inputs => microphones(ui, a),
         Quick::Main if st.mixer => sessions(ui, a),
         _ => {}
+    }
+}
+
+fn microphones(ui: &mut Ui, mut a: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    if st.sound.inputs.is_empty() {
+        ui.center(tr("No microphones available"), a, 13.0, 400, c.dim);
+        return;
+    }
+    let mut note = a.cut_top(MIC_NOTE).inset(4.0, 0.0);
+    ui.text(tr("Muting a microphone affects every app using it."), note.cut_top(19.0), 12.5, 600, c.text);
+    ui.text(tr("Smooth checks activity without recording audio."), note.cut_top(18.0), 11.5, 400, c.dim);
+    let width = ui.p.measure(tr("Unmute"), 12.5, 600).max(ui.p.measure(tr("Mute"), 12.5, 600)).ceil().max(50.0) + 20.0;
+    // Order by use, never by mute state. A click must not move the device.
+    for active in [true, false] {
+        for mic in st.sound.inputs.iter().filter(|m| m.active == active) {
+            let row = a.cut_top(MIC_ROW).inset(0.0, 2.0);
+            ui.p.fill(row, 12.0, c.card);
+            let mut r = row.inset(10.0, 0.0);
+            let button = r.cut_right(width).center(width, 32.0);
+            r.cut_right(8.0);
+            let ink = if mic.muted {
+                c.bad
+            } else if mic.active {
+                c.warn
+            } else {
+                c.dim
+            };
+            ui.p.icon(g::MIC, r.cut_left(20.0), 15.0, ink);
+            r.cut_left(8.0);
+            let mut status = if mic.active { tr("In use") } else { tr("Not in use") }.to_string();
+            if mic.active && !mic.apps.is_empty() {
+                let names = mic.apps.iter().map(|path| st.app_name(path)).collect::<Vec<_>>();
+                status = format!("{status} · {}", names.join(", "));
+            }
+            if mic.muted {
+                status = format!("{} · {status}", tr("Muted"));
+            }
+            ui.text(&mic.name, rect(r.x, r.y + 6.0, r.w, 20.0), 13.0, 600, c.text);
+            ui.text(&status, rect(r.x, r.y + 26.0, r.w, 18.0), 11.5, 400, ink);
+            let action = if mic.muted { tr("Unmute") } else { tr("Mute") };
+            ui.p.fill(button, 10.0, if mic.muted { c.bad.alpha(0.16) } else { c.track });
+            ui.center(action, button, 12.5, 600, c.text);
+            let label = format!("{action} {}", mic.name);
+            let spot = ui.spot(button, &label, 10.0, Act::MicMute(mic.id.clone(), !mic.muted));
+            spot.role = Role::Toggle(mic.muted);
+            spot.tip = Some(format!("{label} · {}", tr("All apps")));
+            spot.detail = status;
+        }
     }
 }
 
@@ -480,6 +552,25 @@ fn sessions(ui: &mut Ui, mut a: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn microphones_scroll_without_moving_playback_or_resizing_on_mute() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        let ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
+        let playback = size(&st, ctx, Quick::Sound);
+        let empty = size(&st, ctx, Quick::Inputs);
+        st.sound.inputs.push(smooth_platform::audio::Input { active: true, ..Default::default() });
+        st.sound.inputs.push(Default::default());
+        let two = size(&st, ctx, Quick::Inputs);
+        assert_eq!(two.1, empty.1 + MIC_ROW);
+        st.sound.inputs[0].muted = true;
+        assert_eq!(size(&st, ctx, Quick::Inputs), two);
+        st.sound.inputs.resize(19, Default::default());
+        assert_eq!(sound_height(&st, Quick::Inputs), MIC_NOTE + 19.0 * MIC_ROW);
+        assert_eq!(size(&st, ctx, Quick::Inputs).1, 620.0);
+        assert_eq!(size(&st, ctx, Quick::Sound), playback);
+    }
 
     #[test]
     fn mixer_keeps_volume_and_tray_in_place() {
