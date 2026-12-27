@@ -1,6 +1,7 @@
 //! The mouse and the keyboard.
 use crate::acts::At;
 use crate::app::{App, Tick};
+use crate::drop::Kind as DragKind;
 use crate::overlay::{Cargo, Panel, Side, Slot};
 use crate::state::*;
 use crate::surface::{Place, Poke};
@@ -8,12 +9,14 @@ use crate::ui::Role;
 use crate::uia::Ask;
 use crate::views::topic;
 use crate::win::{self, Button, Ev};
+use smooth_compose::Bitmap;
 use smooth_core::config::{Bar, Island};
 use smooth_core::edit::{Move, TextBox};
 use smooth_core::i18n::tr;
 use smooth_core::layout::{drop_index, move_item};
 use smooth_core::{rect, Rect};
 use smooth_platform::{audio, clipboard, keys, taskbar, util, wins};
+use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -38,7 +41,12 @@ pub enum Grab {
     Text(Field, Slot),
     /// An app being moved along the bar.
     App(String, isize),
-    Island(Island),
+    /// A copy of a Start icon. Only a completed drop changes the bar.
+    StartPin(String, Option<Rc<Bitmap>>),
+    /// A press on bare glass can start a drag, but never a click.
+    Rim(Island, f32),
+    /// Island and the distance from its centre to the point grabbed.
+    Island(Island, f32),
     /// Grip across the header as a fraction of its width, and distance from its top.
     Settings(f32, f32),
     /// A window hanging on the pointer by its picture.
@@ -47,10 +55,47 @@ pub enum Grab {
 
 /// Pointer travel that turns a click into a drag.
 const APP_DRAG: f32 = 5.0;
-const ISLAND_DRAG: f32 = 9.0;
+const PIN_ICON: f32 = 32.0;
+const ISLAND_DRAG: f32 = 6.0;
 const TAKE_DRAG: f32 = 6.0;
 /// A click on a preview may be a hurried one.
 const WINDOW_DRAG: f32 = 14.0;
+
+// Keep the identity of the window, not the slot number. A running app can move
+// when another one opens, and the two monitors can have different app lists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FileTarget {
+    Gap(usize),
+    Window(String, isize),
+    Group(String),
+    More,
+}
+
+impl FileTarget {
+    fn app(id: &str, mut windows: impl Iterator<Item = isize>) -> Option<Self> {
+        let first = windows.next()?;
+        Some(if windows.next().is_none() { Self::Window(id.into(), first) } else { Self::Group(id.into()) })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct FileDrag {
+    input: isize,
+    kind: DragKind,
+    target: Option<FileTarget>,
+}
+
+impl FileDrag {
+    /// Only a change of target starts a new wait. OLE sends DragOver even at rest.
+    fn change(current: &mut Option<Self>, input: isize, kind: DragKind, target: Option<FileTarget>) -> bool {
+        let next = Self { input, kind, target };
+        if current.as_ref() == Some(&next) {
+            return false;
+        }
+        *current = Some(next);
+        true
+    }
+}
 
 impl App {
     fn index(&self, win: isize) -> Option<usize> {
@@ -138,6 +183,13 @@ impl App {
                     return;
                 }
                 match (slot, drag.clone()) {
+                    (_, Some(id)) if far > APP_DRAG && self.screens[n].surface(*slot).is_some_and(|s| s.what == What::Start) => {
+                        let (slot, place) = (*slot, *place);
+                        self.squeeze(n, slot, false);
+                        self.feel(n, slot, place, None);
+                        self.point(n, None);
+                        self.begin_start_pin(id, self.screens[n].scale);
+                    }
                     (Slot::Bar(Island::Apps), Some(key)) if far > APP_DRAG => {
                         let place = *place;
                         self.hide_tip();
@@ -145,14 +197,8 @@ impl App {
                         self.grab = Grab::App(key, h);
                         self.drag_app(n, x);
                     }
-                    (Slot::Bar(i), None) if far > ISLAND_DRAG && *i != Island::Pill && self.shown.panel.is_none() => {
-                        let i = *i;
-                        let place = *place;
-                        self.hide_tip();
-                        self.squeeze(n, Slot::Bar(i), false);
-                        self.feel(n, Slot::Bar(i), place, None);
-                        self.grab = Grab::Island(i);
-                        self.drag_island(n, i, x);
+                    (Slot::Bar(i), None) if (x - px).abs() > ISLAND_DRAG && self.can_drag_island(n, *i) => {
+                        self.begin_island(n, *i, Some(*place), *px, x);
                     }
                     (Slot::Pop, None) if far > WINDOW_DRAG && matches!(self.panel(), Some(What::Windows(_))) => {
                         let (place, px, py) = (*place, *px, *py);
@@ -179,10 +225,13 @@ impl App {
                 self.place_caret(n, slot, f, x, true);
             }
             Grab::App(..) => self.drag_app(n, x),
-            Grab::Island(i) => {
-                let i = *i;
-                self.drag_island(n, i, x);
+            Grab::StartPin(..) => self.drag_start_pin(),
+            Grab::Rim(i, px) => {
+                if (x - px).abs() > ISLAND_DRAG && self.can_drag_island(n, *i) {
+                    self.begin_island(n, *i, None, *px, x);
+                }
             }
+            Grab::Island(i, grip) => self.drag_island(n, *i, *grip, x),
             Grab::Window | Grab::Settings(..) => {}
         }
     }
@@ -273,9 +322,11 @@ impl App {
         let hit = at.and_then(|(x, y)| self.screens[n].hit(&self.st, x, y)).filter(|(s, _)| self.shown.menu.is_none() || *s == Slot::Menu).map(|(s, p)| (win, s, p));
         self.pointer = at.map(|(x, y)| (win, x, y));
         let over_apps = matches!(hit, Some((_, Slot::Bar(Island::Apps), _)));
-        let field = hit.and_then(|(_, s, p)| self.screens[n].spot(s, p?)).is_some_and(|(s, _)| s.role == Role::Field);
-        let title = matches!(hit, Some((_, Slot::Settings, None))) && at.is_some_and(|(x, y)| self.settings_header(n, x, y).is_some());
-        win::pointer_cursor(field, title);
+        if self.file_drag.is_none() {
+            let field = hit.and_then(|(_, s, p)| self.screens[n].spot(s, p?)).is_some_and(|(s, _)| s.role == Role::Field);
+            let title = matches!(hit, Some((_, Slot::Settings, None))) && at.is_some_and(|(x, y)| self.settings_header(n, x, y).is_some());
+            win::pointer_cursor(field, title);
+        }
         let was = std::mem::replace(&mut self.hover, hit);
         // The edge strip and the visible pill share a hit target. A move
         // between them must start or stop the effect even on the same spot.
@@ -293,9 +344,6 @@ impl App {
         if let Some((w, slot, _)) = was.filter(|w| hit.is_none_or(|h| (h.0, h.1) != (w.0, w.1))) {
             if let Some(k) = self.index(w) {
                 let _ = self.screens[k].with(&self.st, self.motion, slot, |cx, s| s.page.hover(cx, None));
-                if let Slot::Bar(i) = slot {
-                    self.screens[k].lift(&self.st, i, false, self.motion);
-                }
                 if slot == Slot::Bar(Island::Apps) {
                     self.screens[k].magnify(None, self.motion);
                 }
@@ -303,12 +351,13 @@ impl App {
         }
         if let Some((_, slot, place)) = hit {
             let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.hover(cx, place));
-            if let (Slot::Bar(i), true) = (slot, was.is_none_or(|w| (w.0, w.1) != (win, slot))) {
-                self.screens[n].lift(&self.st, i, true, self.motion);
-            }
             if over_apps && !matches!(was, Some((w, Slot::Bar(Island::Apps), _)) if w == win) {
                 self.screens[n].magnify(at.map(|a| a.0), self.motion);
             }
+        }
+        // A file drag uses the usual hover highlight but has its own preview timer.
+        if self.file_drag.is_some() {
+            return;
         }
         let spot = hit.and_then(|(_, s, p)| self.screens[n].spot(s, p?)).map(|(s, _)| s.clone());
         // Pointing chooses in the switcher only after the cursor has moved.
@@ -397,7 +446,7 @@ impl App {
 
     fn press(&mut self, h: isize, button: Button, sx: i32, sy: i32) {
         let Some(n) = self.index(h) else { return };
-        if matches!(self.grab, Grab::Window) {
+        if matches!(self.grab, Grab::Window | Grab::StartPin(..)) {
             // Any other button means "never mind".
             win::capture(None);
             return self.let_go();
@@ -425,6 +474,13 @@ impl App {
             }
         }
         let Some((spot, r)) = place.and_then(|p| self.screens[n].spot(slot, p)).map(|(s, r)| (s.clone(), r)) else {
+            if let (Slot::Bar(i), Button::Left) = (slot, button) {
+                if self.can_drag_island(n, i) {
+                    win::capture(Some(h));
+                    self.grab = Grab::Rim(i, x);
+                    return;
+                }
+            }
             // On an empty part of the bar the right button still means the bar's menu.
             if self.is_island(n, slot) && button == Button::Right {
                 self.open_menu(What::Menu(Menu::Bar), self.screens[n].m.id, x, y);
@@ -466,6 +522,9 @@ impl App {
                 Grab::Press { win: h, slot, place, label: spot.label.clone(), button, x, y, drag: spot.drag.clone(), take: spot.take }
             }
         };
+        if slot == Slot::Bar(Island::Pill) {
+            self.sync_idle_twinkle();
+        }
     }
     /// What was pressed gives way and lights up at that point; `None` when it is let go.
     fn feel(&mut self, n: usize, slot: Slot, place: Place, at: Option<(f32, f32)>) {
@@ -493,6 +552,26 @@ impl App {
 
     fn release(&mut self, h: isize, button: Button, sx: i32, sy: i32) {
         let Some(n) = self.index(h) else { return };
+        // A fast drag can arrive as a press and release with no intervening move.
+        let finish_drag = match self.grab {
+            Grab::Rim(..) | Grab::Island(..) | Grab::Press { slot: Slot::Bar(_), button: Button::Left, drag: None, take: None, .. } => true,
+            Grab::Press { slot, button: Button::Left, drag: Some(_), .. } => self.screens[n].surface(slot).is_some_and(|s| s.what == What::Start),
+            _ => false,
+        };
+        if button == Button::Left && finish_drag {
+            self.moved(h, sx, sy);
+        }
+        if matches!(self.grab, Grab::StartPin(..)) {
+            self.last = (sx, sy);
+            let target = self.start_pin_target();
+            let Grab::StartPin(id, _) = std::mem::replace(&mut self.grab, Grab::None) else { return };
+            win::capture(None);
+            self.end_start_pin();
+            if let (Button::Left, Some((n, at))) = (button, target) {
+                self.pin_dropped(self.screens[n].input, at, vec![(id, None)]);
+            }
+            return;
+        }
         if matches!(self.grab, Grab::Settings(..)) {
             self.moved(h, sx, sy);
             self.grab = Grab::None;
@@ -585,6 +664,7 @@ impl App {
                     self.drop_app(n, &id);
                 }
             }
+            Grab::StartPin(..) => self.end_start_pin(),
             Grab::Island(..) => {
                 self.shown.held = None;
                 self.dirty |= topic::VIEW;
@@ -593,7 +673,7 @@ impl App {
                 self.shown.cargo = None;
                 self.dirty |= topic::VIEW;
             }
-            Grab::Text(..) | Grab::Settings(..) => {}
+            Grab::Text(..) | Grab::Settings(..) | Grab::Rim(..) => {}
         }
     }
 
@@ -642,6 +722,66 @@ impl App {
         }
     }
 
+    fn begin_start_pin(&mut self, id: String, scale: f32) {
+        let key = self.st.cfg.bar.icons.get(&id).unwrap_or(&id);
+        let icon = self.st.icon(key).or_else(|| {
+            let px = (PIN_ICON * scale).ceil() as u32;
+            let name = self.st.app_name(&id);
+            let bytes = self.gfx.offscreen(px, px, scale, |p| crate::ui::letter(p, &self.st.pal, &name, p.area())).ok()?;
+            Some(Bitmap::new(px, px, bytes))
+        });
+        // Expanded Start can displace the entire apps row on narrow displays.
+        self.close_keep_focus();
+        self.grab = Grab::StartPin(id, icon);
+        self.aside();
+        self.drag_start_pin();
+    }
+
+    /// Capture stays with the source window, even across displays of different scales.
+    fn start_pin_target(&self) -> Option<(usize, usize)> {
+        self.screens.iter().enumerate().find_map(|(n, s)| {
+            let at = (self.last.0 - s.m.x, self.last.1 - s.m.y);
+            if !(0..s.m.w).contains(&at.0) || !(0..s.m.h).contains(&at.1) {
+                return None;
+            }
+            Some((n, s.drag_areas().start_gap(at)?))
+        })
+    }
+
+    fn drag_start_pin(&mut self) {
+        let target = self.start_pin_target();
+        self.show_pin_gap(target.map(|(n, i)| (self.screens[n].m.id, i)));
+        let Grab::StartPin(_, Some(icon)) = &self.grab else { return };
+        let mut at = self.last;
+        if let Some((n, _)) = target {
+            // Leave the insertion mark visible, including at the top edge.
+            let s = &self.screens[n];
+            if let Some(r) = s.drag_areas().apps {
+                let y = match self.st.cfg.bar.edge {
+                    smooth_core::config::Edge::Bottom => r.y - 8.0 * s.scale,
+                    smooth_core::config::Edge::Top => r.bottom() + PIN_ICON * s.scale,
+                };
+                at.1 = s.m.y + y.round() as i32;
+            }
+        }
+        let scale = PIN_ICON / icon.w.max(icon.h).max(1) as f32;
+        let size = ((icon.w as f32 * scale).max(1.0), (icon.h as f32 * scale).max(1.0));
+        for s in &mut self.screens {
+            let _ = s.hold(self.motion, icon, size, at, 0.0);
+        }
+    }
+
+    fn end_start_pin(&mut self) {
+        self.show_pin_gap(None);
+        for s in &mut self.screens {
+            s.let_go(self.motion, true);
+        }
+        self.aside();
+        if self.shown.settings.is_none() && self.shown.panel.is_none() {
+            self.restore_focus(true);
+        }
+    }
+
     fn drag_app(&mut self, n: usize, x: f32) {
         let Grab::App(id, _) = &self.grab else { return };
         let id = id.clone();
@@ -671,17 +811,30 @@ impl App {
             self.set(|c| c.bar.pins = Some(pins));
         }
     }
-    fn drag_island(&mut self, n: usize, i: Island, x: f32) {
-        self.shown.held = Some((i, x));
+    fn can_drag_island(&self, n: usize, i: Island) -> bool {
+        (!self.st.cfg.bar.center_apps || i != Island::Apps) && (self.shown.panel.is_none() || self.soft) && self.is_island(n, Slot::Bar(i))
+    }
+    fn begin_island(&mut self, n: usize, i: Island, place: Option<Place>, px: f32, x: f32) {
+        let Some(r) = self.screens[n].island(i) else { return };
+        let grip = px - r.cx();
+        self.hide_tip();
+        if self.soft {
+            self.close(false);
+        }
+        if let Some(p) = place {
+            self.squeeze(n, Slot::Bar(i), false);
+            self.feel(n, Slot::Bar(i), p, None);
+        }
+        self.grab = Grab::Island(i, grip);
+        self.drag_island(n, i, grip, x);
+    }
+    fn drag_island(&mut self, n: usize, i: Island, grip: f32, x: f32) {
+        let screen = &self.screens[n];
+        self.shown.held = Some((screen.m.id, i, x - grip));
         self.dirty |= topic::VIEW;
-        // The first island to the right of the pointer comes after it.
-        let next = self.screens[n].bar.iter().filter(|b| b.0 != i && b.1.rect.cx() > x).min_by(|a, b| a.1.rect.x.total_cmp(&b.1.rect.x)).map(|b| b.0);
-        let mut order = self.st.cfg.bar.order.clone();
-        order.retain(|o| *o != i);
-        let at = next.and_then(|k| order.iter().position(|o| *o == k)).unwrap_or(order.len());
-        order.insert(at, i);
-        if order != self.st.cfg.bar.order {
-            self.set(|c| c.bar.order = order);
+        let centres = screen.bar.iter().map(|(kind, s)| (*kind, s.rect.cx()));
+        if let Some((from, to)) = island_move(&self.st.cfg.bar.order, centres, i, x) {
+            self.set(|c| move_item(&mut c.bar.order, from, to));
         }
     }
 
@@ -869,6 +1022,13 @@ impl App {
         let k = VIRTUAL_KEY(k);
         self.key_used = false;
         if self.composing() {
+            return;
+        }
+        if matches!(self.grab, Grab::StartPin(..)) {
+            if k == VK_ESCAPE {
+                win::capture(None);
+                self.let_go();
+            }
             return;
         }
         let (ctrl, shift) = (win::held(VK_CONTROL), win::held(VK_SHIFT));
@@ -1323,15 +1483,18 @@ impl App {
 
     // Dragging from other programs.
 
-    pub fn dragged(&mut self, h: isize, at: Option<(i32, i32)>) {
+    pub fn dragged(&mut self, h: isize, at: Option<((i32, i32), DragKind)>) {
         let Some(n) = self.index(h) else { return };
         match at {
-            Some((sx, sy)) => {
+            Some(((sx, sy), kind)) => {
                 self.last = (sx, sy);
                 self.at_the_edge(n);
                 let (x, y) = self.screens[n].desktop_point(sx, sy);
+                self.hide_tip();
+                self.track_file(n, kind);
+                self.after(Tick::FilePointer, 50);
                 let on_pill = matches!(self.screens[n].hit(&self.st, x, y), Some((Slot::Bar(Island::Pill), _)));
-                if on_pill && self.shown.panel.is_none() && self.st.cfg.home.stash {
+                if kind != DragKind::StashFiles && on_pill && self.shown.panel.is_none() && self.st.cfg.home.stash {
                     (self.st.tab, self.st.day) = (Tab::Stash, self.st.today());
                     if let (m, Some(r)) = (self.screens[n].m.id, self.screens[n].island(Island::Pill)) {
                         self.open_soft(What::Home, m, r);
@@ -1339,11 +1502,183 @@ impl App {
                 }
                 self.cancel(Tick::Unhover);
             }
-            None => self.after(Tick::Unhover, 350),
+            None => {
+                self.cancel(Tick::Reveal(h));
+                if self.file_drag.as_ref().is_none_or(|d| d.input == h) {
+                    self.stop_file_drag();
+                    // The pointer crosses a short gap on the way to a window preview.
+                    self.after(Tick::Unhover, 350);
+                }
+            }
         }
     }
-    pub fn dropped(&mut self, _h: isize, files: Vec<String>, text: Option<String>) {
+    pub fn stop_file_drag(&mut self) {
+        if let Some(n) = self.file_drag.as_ref().and_then(|d| self.index(d.input)) {
+            self.point(n, None);
+        }
+        self.file_drag = None;
+        self.show_pin_gap(None);
+        self.cancel(Tick::FileHover);
+        self.cancel(Tick::FilePointer);
+    }
+
+    fn show_pin_gap(&mut self, gap: Option<(isize, usize)>) {
+        if self.st.pin_gap != gap {
+            self.st.pin_gap = gap;
+            self.dirty |= topic::APPS;
+        }
+    }
+
+    fn file_target(&self, n: usize, x: f32, y: f32) -> Option<(FileTarget, Rect)> {
+        let s = &self.screens[n];
+        let (slot, place) = s.hit(&self.st, x, y)?;
+        let (spot, r) = s.spot(slot, place?)?;
+        let what = &s.surface(slot)?.what;
+        let windows = |id: &str| self.st.windows_on(id, s.m.id).into_iter().map(|w| w.hwnd);
+        let target = match (slot, what, &spot.act) {
+            (Slot::Bar(Island::Apps), What::Island(Island::Apps), Act::App(id)) | (Slot::Pop, What::Widget(Island::Apps), Act::App(id)) => FileTarget::app(id, windows(id))?,
+            (Slot::Bar(Island::Apps), _, Act::Toggle(What::Widget(Island::Apps))) => FileTarget::More,
+            (Slot::Pop, What::Windows(id), Act::Window(hwnd)) if windows(id).any(|w| w == *hwnd) => FileTarget::Window(id.clone(), *hwnd),
+            _ => return None,
+        };
+        Some((target, r))
+    }
+
+    fn track_file(&mut self, n: usize, kind: DragKind) {
+        let at = self.file_pointer(n);
+        let s = &self.screens[n];
+        let (x, y) = s.point(at.0, at.1);
+        let areas = s.drag_areas();
+        let monitor = s.m.id;
+        // Keep the extra width while crossing the row. Shrinking under a stationary
+        // pointer would turn the neighbouring icon's centre back into a seam.
+        if kind == DragKind::StashFiles || !areas.on_strip(at) || self.st.pin_gap_on(monitor).is_none() {
+            self.show_pin_gap(None);
+        }
+        let gap = areas.gap(at).filter(|_| kind != DragKind::StashFiles);
+        let target = gap.map(FileTarget::Gap).or_else(|| self.file_target(n, x, y).map(|(t, _)| t));
+        let over = gap.is_none() && target.is_some();
+        if FileDrag::change(&mut self.file_drag, self.screens[n].input, kind, target) {
+            self.cancel(Tick::FileHover);
+            if over {
+                self.after(Tick::FileHover, 400);
+            } else if gap.is_some() {
+                // Don't displace icons as the pointer passes quickly between them.
+                self.after(Tick::FileHover, 80);
+            }
+        }
+        self.point(n, over.then_some((x, y)));
+    }
+
+    fn file_pointer(&self, n: usize) -> (i32, i32) {
+        let s = &self.screens[n];
+        let (x, y) = self.pointer();
+        (x - s.m.x, y - s.m.y)
+    }
+
+    // OLE may skip further DragOver callbacks after a target declines the drop.
+    // The icon and the popup share a single input HWND. Follow the actual cursor
+    // until DragLeave/Drop so a thumbnail can be selected within that same HWND.
+    pub fn check_file_pointer(&mut self) {
+        let Some(drag) = &self.file_drag else { return };
+        let Some(n) = self.index(drag.input) else { return };
+        self.track_file(n, drag.kind);
+        self.after(Tick::FilePointer, 50);
+    }
+
+    pub fn file_hovered(&mut self) {
+        let Some(drag) = &self.file_drag else { return };
+        let Some(n) = self.index(drag.input) else { return };
+        let at = self.file_pointer(n);
+        let monitor = self.screens[n].m.id;
+        if drag.kind != DragKind::StashFiles {
+            if let Some(i) = self.screens[n].drag_areas().gap(at) {
+                if drag.target == Some(FileTarget::Gap(i)) {
+                    self.show_pin_gap(Some((monitor, i)));
+                }
+                return;
+            }
+        }
+        let (x, y) = self.screens[n].point(at.0, at.1);
+        let Some((target, from)) = self.file_target(n, x, y) else { return };
+        if drag.target.as_ref() != Some(&target) {
+            return;
+        }
+        match target {
+            FileTarget::Gap(_) => (),
+            FileTarget::Window(_, hwnd) => {
+                if !wins::exists(hwnd) {
+                    return;
+                }
+                if self.soft || matches!(self.panel(), Some(What::Windows(_) | What::Widget(Island::Apps))) {
+                    self.close(false);
+                }
+                // No click, mouse capture or data transfer. The source owns the drag
+                // until the user releases it over the destination app.
+                if wins::foreground() != hwnd {
+                    wins::activate(hwnd);
+                }
+            }
+            FileTarget::Group(_) | FileTarget::More => {
+                if self.shown.panel.is_some() && !self.soft && !matches!(self.panel(), Some(What::Widget(Island::Apps) | What::Windows(_))) {
+                    return;
+                }
+                let what = if let FileTarget::Group(id) = target { What::Windows(id) } else { What::Widget(Island::Apps) };
+                if self.shown.panel.as_ref().is_none_or(|p| p.monitor != monitor || p.what != what) {
+                    self.open_soft(what, monitor, from);
+                }
+            }
+        }
+    }
+
+    pub fn pin_dropped(&mut self, h: isize, at: usize, targets: Vec<(String, Option<String>)>) {
+        self.dragged(h, None);
+        let Some(n) = self.index(h) else { return };
+        let monitor = self.screens[n].m.id;
+        let placed = self.st.tasks_on(monitor);
+        let before = placed.get(at).map(|t| t.id.as_str());
+        let mut targets = targets;
+        for (id, _) in &mut targets {
+            if id.contains(":\\") && id.to_ascii_lowercase().ends_with(".exe") {
+                if let Some(a) = self.st.apps.iter().find(|a| a.target.eq_ignore_ascii_case(id)) {
+                    id.clone_from(&a.id);
+                }
+            }
+        }
+        let mut pins = self.st.pins().to_vec();
+        let added = insert_pins(&mut self.st.order, &mut pins, before, targets.iter().map(|(id, _)| id.clone()).collect());
+        // A repeat drop also retries an unavailable image. A manually chosen
+        // icon always wins over an icon suggested by a file being dropped.
+        for id in &added {
+            self.st.icons.borrow_mut().remove(self.st.cfg.bar.icons.get(id).unwrap_or(id));
+        }
+        self.dirty |= topic::ICONS;
+        let changed = pins != self.st.pins() || added.iter().any(|id| self.st.cfg.bar.hidden_apps.contains(id));
+        if changed || targets.iter().any(|(_, icon)| icon.is_some()) {
+            self.set(|c| {
+                for (target, icon) in targets {
+                    if let Some(path) = icon {
+                        if let Some(id) = added.iter().find(|a| **a == target || (target.contains(":\\") && a.eq_ignore_ascii_case(&target))) {
+                            c.bar.icons.entry(id.clone()).or_insert(path);
+                        }
+                    }
+                }
+                c.bar.hidden_apps.retain(|id| !added.contains(id));
+                c.bar.pins = Some(pins);
+            });
+        }
+        if !changed {
+            self.windows();
+        }
+        if !self.st.shows_pins(monitor) {
+            self.say(tr("Pinned to the bar"), tr("See your pins on the main display."));
+        }
+    }
+
+    pub fn dropped(&mut self, h: isize, files: Vec<String>, text: Option<String>) {
         use smooth_core::stash::StashKind;
+        self.stop_file_drag();
+        self.cancel(Tick::Reveal(h));
         if !files.is_empty() {
             self.keep(StashKind::Files(files));
         } else if let Some(t) = text.filter(|t| !t.trim().is_empty()) {
@@ -1386,6 +1721,23 @@ impl App {
     }
 }
 
+/// A move is relative to the last visible neighbour crossed. Merely starting
+/// a drag must not reorder a hidden tray or privacy pill. The apps row is a
+/// single neighbour, so crossing its midpoint switches sides in either mode.
+fn island_move(order: &[Island], centres: impl Iterator<Item = (Island, f32)>, item: Island, x: f32) -> Option<(usize, usize)> {
+    let from = order.iter().position(|i| *i == item)?;
+    let mut to = from;
+    for (kind, center) in centres {
+        let Some(at) = order.iter().position(|i| *i == kind) else { continue };
+        if at < from && x < center {
+            to = to.min(at);
+        } else if at > from && x > center {
+            to = to.max(at);
+        }
+    }
+    (from != to).then_some((from, to))
+}
+
 fn first_tray<'a>(mut spots: impl Iterator<Item = (Place, &'a Act)>) -> Option<Place> {
     spots.find_map(|(p, a)| matches!(a, Act::Tray(_)).then_some(p))
 }
@@ -1408,6 +1760,26 @@ fn answer(open: Option<(&What, isize)>, key: &What, here: isize, any: bool) -> A
     }
 }
 
+/// Position in the complete row using the next visible app as an anchor. A display
+/// can omit apps from other monitors, and running apps can be mixed in with pins.
+fn insert_pins(order: &mut Vec<String>, pins: &mut Vec<String>, before: Option<&str>, targets: Vec<String>) -> Vec<String> {
+    let mut added = Vec::new();
+    for id in targets {
+        let id = if id.contains(":\\") { order.iter().chain(&added).find(|o| o.eq_ignore_ascii_case(&id)).cloned().unwrap_or(id) } else { id };
+        if !added.contains(&id) {
+            added.push(id);
+        }
+    }
+    let at = before.and_then(|id| order.iter().position(|o| o == id)).unwrap_or(order.len());
+    let at = order[..at].iter().filter(|o| !added.contains(o)).count();
+    order.retain(|o| !added.contains(o));
+    order.splice(at..at, added.iter().cloned());
+    pins.retain(|p| !added.contains(p));
+    let pos = order[..at].iter().filter(|id| pins.contains(id)).count().min(pins.len());
+    pins.splice(pos..pos, added.iter().cloned());
+    added
+}
+
 fn pointer_moved(origin: &mut Option<(i32, i32)>, at: (i32, i32)) -> bool {
     match *origin {
         Some(start) if (at.0 - start.0).abs().max((at.1 - start.1).abs()) <= 4 => false,
@@ -1422,6 +1794,71 @@ fn pointer_moved(origin: &mut Option<(i32, i32)>, at: (i32, i32)) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drag_crosses_the_apps_row_without_disturbing_hidden_neighbours() {
+        use Island::*;
+        let mut order = vec![Memory, Pill, Apps, Status, Privacy, Tray, ShowDesktop];
+        let centres = [(Memory, 70.0), (Pill, 140.0), (Apps, 540.0), (Status, 975.0), (ShowDesktop, 1080.0)];
+        assert_eq!(island_move(&order, centres.into_iter(), Status, 940.0), None);
+        assert_eq!(island_move(&order, centres.into_iter(), Pill, 539.0), None);
+        let (from, to) = island_move(&order, centres.into_iter(), Pill, 541.0).unwrap();
+        move_item(&mut order, from, to);
+        assert_eq!(order, [Memory, Apps, Pill, Status, Privacy, Tray, ShowDesktop]);
+        let moved = [(Memory, 70.0), (Apps, 540.0), (Pill, 900.0), (Status, 975.0), (ShowDesktop, 1080.0)];
+        let (from, to) = island_move(&order, moved.into_iter(), ShowDesktop, 539.0).unwrap();
+        move_item(&mut order, from, to);
+        assert_eq!(order, [Memory, ShowDesktop, Apps, Pill, Status, Privacy, Tray]);
+    }
+
+    #[test]
+    fn default_pills_can_move_across_apps_in_both_layouts() {
+        use Island::*;
+        for center_apps in [true, false] {
+            let mut cfg = smooth_core::config::Config::default();
+            cfg.bar.center_apps = center_apps;
+            let centers = [(Disk, 50.0), (Memory, 120.0), (Cpu, 185.0), (Pill, 260.0), (Apps, 600.0), (Status, 960.0), (Ai, 1050.0)];
+            let (from, to) = island_move(&cfg.bar.order, centers.into_iter(), Cpu, 650.0).unwrap();
+            move_item(&mut cfg.bar.order, from, to);
+            cfg.repair();
+            assert_eq!(cfg.bar.order, [Disk, Memory, Pill, Apps, Cpu, Status, Privacy, Ai]);
+            let (from, to) = island_move(&cfg.bar.order, centers.into_iter(), Status, 175.0).unwrap();
+            move_item(&mut cfg.bar.order, from, to);
+            assert_eq!(cfg.bar.order, [Disk, Memory, Status, Pill, Apps, Cpu, Privacy, Ai]);
+        }
+    }
+
+    #[test]
+    fn dropped_pins_follow_the_visible_anchor_without_duplicates() {
+        let mut pins = vec!["Hidden".into(), "Editor".into(), "Player".into()];
+        let mut order = vec!["Hidden".into(), "Editor".into(), "Running".into(), "Player".into()];
+        let site = "https://example.org/Read?ID=2#Here";
+        insert_pins(&mut order, &mut pins, Some("Player"), vec![site.into(), "Running".into(), site.into()]);
+        assert_eq!(order, ["Hidden", "Editor", site, "Running", "Player"]);
+        assert_eq!(pins, order);
+        insert_pins(&mut order, &mut pins, Some("Editor"), vec!["Player".into()]);
+        assert_eq!(pins, ["Hidden", "Player", "Editor", site, "Running"]);
+        assert_eq!(pins, order);
+        insert_pins(&mut order, &mut pins, None, vec![r"C:\Games\App.exe".into(), r"c:\games\app.exe".into()]);
+        assert_eq!(pins.len(), 6);
+        assert_eq!(order.last().unwrap(), r"C:\Games\App.exe");
+    }
+
+    #[test]
+    fn saved_pins_survive_restart_and_app_discovery() {
+        use smooth_core::{config::Config, tasks};
+        let mut pins = vec![];
+        insert_pins(&mut vec![], &mut pins, None, vec!["https://example.org/Read?ID=2#Here".into(), r"C:\Tools\Shortcut.lnk".into(), "App".into()]);
+        let mut cfg = Config::default();
+        cfg.bar.pins = Some(pins.clone());
+        let tmp = std::env::temp_dir().join(format!("smooth-pin-test-{}.toml", std::process::id()));
+        cfg.save(&tmp).unwrap();
+        let loaded = Config::load(&tmp);
+        std::fs::remove_file(tmp).unwrap();
+        let discovered = tasks::mend(&loaded.bar.pins.unwrap(), &[], &[("App", r"C:\Tools\Update.exe")]);
+        let restored = tasks::arrange(&mut vec![], &discovered, &[], &[]);
+        assert_eq!(restored.into_iter().map(|t| t.id).collect::<Vec<_>>(), pins);
+    }
 
     #[test]
     fn win_b_skips_controls_and_hidden_icons() {
@@ -1442,6 +1879,31 @@ mod tests {
         assert_eq!(answer(Some((&home, 1)), &start, 2, true), Answer::Move);
         assert_eq!(answer(Some((&start, 1)), &clips, 1, false), Answer::Open);
         assert_eq!(answer(Some((&clips, 1)), &clips, 2, false), Answer::Move);
+    }
+
+    #[test]
+    fn file_hover_never_launches_a_pin_and_asks_before_picking_a_group() {
+        assert_eq!(FileTarget::app("Editor", std::iter::empty()), None);
+        assert_eq!(FileTarget::app("Editor", [6].into_iter()), Some(FileTarget::Window("Editor".into(), 6)));
+        assert_eq!(FileTarget::app("Editor", [6, 9].into_iter()), Some(FileTarget::Group("Editor".into())));
+    }
+
+    #[test]
+    fn file_hover_arms_once_per_monitor_app_and_preview() {
+        let mut drag = None;
+        let app = || Some(FileTarget::Group("Editor".into()));
+        let preview = |h| Some(FileTarget::Window("Editor".into(), h));
+        assert!(FileDrag::change(&mut drag, 1, DragKind::Files, app()));
+        assert!(!FileDrag::change(&mut drag, 1, DragKind::Files, app()));
+        assert!(FileDrag::change(&mut drag, 2, DragKind::Files, app()));
+        assert!(FileDrag::change(&mut drag, 2, DragKind::Files, preview(3)));
+        assert!(!FileDrag::change(&mut drag, 2, DragKind::Files, preview(3)));
+        assert!(FileDrag::change(&mut drag, 2, DragKind::Files, preview(7)));
+        assert!(FileDrag::change(&mut drag, 2, DragKind::Files, None));
+        assert!(FileDrag::change(&mut drag, 2, DragKind::Files, preview(7)));
+        assert!(FileDrag::change(&mut drag, 2, DragKind::Files, Some(FileTarget::Window("Browser".into(), 7))));
+        drag = None;
+        assert!(FileDrag::change(&mut drag, 2, DragKind::Files, Some(FileTarget::Window("Browser".into(), 7))));
     }
 
     #[test]

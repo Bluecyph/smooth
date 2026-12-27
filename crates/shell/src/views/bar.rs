@@ -700,7 +700,19 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
     });
     let tasks = st.tasks_on(ctx.monitor);
     let n = tasks.len().min(ctx.apps);
-    for t in &tasks[..n] {
+    let gap = st.pin_gap_on(ctx.monitor).map(|i| i.min(n));
+    for i in 0..=n {
+        if gap == Some(i) && ctx.compact_gap {
+            f.add(0.0, |ui, r| ui.p.fill(r.center(3.0, 22.0), 1.5, c.accent));
+        } else if gap == Some(i) {
+            f.add(SLOT, |ui, r| {
+                let tile = r.center(34.0, 32.0);
+                ui.p.fill(tile, 10.0, c.accent.alpha(0.17));
+                ui.p.stroke(tile, 10.0, 1.0, c.accent.alpha(0.72));
+                ui.p.icon(g::ADD, tile, 17.0, c.accent);
+            });
+        }
+        let Some(t) = tasks[..n].get(i) else { break };
         f.add(SLOT, |ui, r| {
             let name = st.app_name(&t.id);
             let on = t.windows.contains(&st.active);
@@ -1089,7 +1101,7 @@ mod tests {
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
         let sh = smooth_compose::Gfx::fonts().unwrap();
-        let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
+        let ctx = Ctx { compact_gap: false, apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
         let status = |st: &State| size(st, &sh, ctx, Island::Status);
         let idle = status(&st);
         let privacy = |st: &State| size(st, &sh, ctx, Island::Privacy);
@@ -1120,7 +1132,7 @@ mod tests {
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
         let sh = smooth_compose::Gfx::fonts().unwrap();
-        let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
+        let ctx = Ctx { compact_gap: false, apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
         let check = |st: &State, expected| {
             assert_eq!(st.pill(), expected);
             for &i in Island::ALL {
@@ -1239,7 +1251,7 @@ mod tests {
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
         let sh = smooth_compose::Gfx::fonts().unwrap();
-        let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
+        let ctx = Ctx { compact_gap: false, apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
         st.cfg.bar.idle_display = IdleDisplay::Minimal;
         for &style in MinimalStyle::ALL {
             st.cfg.bar.minimal_style = style;
@@ -1326,7 +1338,7 @@ mod tests {
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
         let sh = smooth_compose::Gfx::fonts().unwrap();
-        let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
+        let ctx = Ctx { compact_gap: false, apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
         let fallback = size(&st, &sh, ctx, Island::Pill);
         st.weather = Some(Weather { temp: -12.0, feels: -14.0, sky: Sky::Snow, day: false, wind: 4.0, humidity: 60.0, hours: vec![], days: vec![] });
         assert_eq!(size(&st, &sh, ctx, Island::Pill), fallback);

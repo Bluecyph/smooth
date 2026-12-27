@@ -184,8 +184,8 @@ pub struct Shown {
     pub tip: Option<Panel>,
     /// The colour preview outlives hover and the bar itself.
     pub picker: Option<Panel>,
-    /// An island under the pointer while it is being dragged, and the pointer's place.
-    pub held: Option<(Island, f32)>,
+    /// Only the grabbed copy follows the pointer. Other monitors preview the order.
+    pub held: Option<(isize, Island, f32)>,
     pub cargo: Option<Cargo>,
 }
 
@@ -206,6 +206,7 @@ pub struct Overlay {
     pub show: isize,
     pub input: isize,
     pub input_bounds: (i32, i32, i32, i32),
+    drop_areas: Rc<std::cell::Cell<crate::drop::Areas>>,
     gfx: Rc<Gfx>,
     _target: DesktopWindowTarget,
     /// The islands, and what opens above them.
@@ -272,12 +273,13 @@ impl Overlay {
         root.Children()?.InsertAtTop(&panels)?;
         let style = GlassStyle::new(gfx, Backdrop::Solid, scale, Self::shadow(st), &st.pal)?;
         let o = Overlay {
-            ctx: Ctx { apps: 0, monitor: m.id, w: m.w as f32 / scale, h: m.h as f32 / scale },
+            ctx: Ctx { compact_gap: false, apps: 0, monitor: m.id, w: m.w as f32 / scale, h: m.h as f32 / scale },
             m: m.clone(),
             scale,
             show,
             input,
             input_bounds: (0, 0, 1, 1),
+            drop_areas: crate::drop::accept(input),
             gfx: gfx.clone(),
             _target: target,
             bars,
@@ -475,9 +477,10 @@ impl Overlay {
                 p.1.x = ((self.ctx.w - p.1.w) / 2.0).round();
             }
         }
-        if let Some((i, x)) = shown.held {
+        let dragging = shown.held.filter(|(monitor, _, _)| *monitor == self.m.id);
+        if let Some((_, i, x)) = dragging {
             if let Some(p) = places.iter_mut().find(|p| p.0 == i) {
-                p.1.x = x - p.1.w / 2.0;
+                p.1.x = (x - p.1.w / 2.0).clamp(0.0, (self.ctx.w - p.1.w).max(0.0));
             }
         }
         let bottom = st.cfg.bar.edge == Edge::Bottom;
@@ -493,7 +496,7 @@ impl Overlay {
             match old.iter().position(|b| b.0 == *i) {
                 Some(k) => {
                     let (_, mut s) = old.remove(k);
-                    let held = shown.held.is_some_and(|h| h.0 == *i);
+                    let held = dragging.is_some_and(|(_, item, _)| item == *i);
                     let opens = matches!(s.what, What::Island(_)) && !matches!(what, What::Island(_));
                     // Growing swings a little, going back does not.
                     let spring = match panel {
@@ -503,7 +506,6 @@ impl Overlay {
                     };
                     s.update(&cx, &what, *r, dirty, spring)?;
                     if opens || held {
-                        s.glass.lift(0.0, motion.feedback())?;
                         // Panels lie above the other islands.
                         if let Some((_, c)) = self.carriers.iter().find(|c| c.0 == *i) {
                             self.bars.Children()?.Remove(&c.visual)?;
@@ -724,9 +726,25 @@ impl Overlay {
         [&self.sheet, &self.pop, &self.cargo].into_iter().flatten().flat_map(|s| s.page.out.thumbs.iter().map(move |(h, r)| (*h, px(r.offset(s.rect.x, s.rect.y), k)))).collect()
     }
 
+    pub fn drag_areas(&self) -> crate::drop::Areas {
+        self.drop_areas.get()
+    }
+
     /// Take clicks exactly where there is glass.
     fn mask(&mut self, st: &State) {
         let k = self.scale;
+        let apps = self.surface(Slot::Bar(Island::Apps)).filter(|s| self.side.shows(Island::Apps) && matches!(s.what, What::Island(Island::Apps))).map(|s| s.rect);
+        let previews = self.pop.as_ref().filter(|s| matches!(s.what, What::Windows(_) | What::Widget(Island::Apps)));
+        self.drop_areas.set(crate::drop::Areas {
+            origin: (self.m.x, self.m.y),
+            apps: apps.map(|r| px(r, k)),
+            edge: apps.map(|r| px(self.to_the_edge(st, Island::Apps, r), k)),
+            previews: previews.map(|s| px(s.rect, k)),
+            covers: [&self.pop, &self.sheet, &self.menu, &self.settings].map(|s| s.as_ref().map(|s| px(s.rect, k))),
+            scale: k,
+            visible: self.ctx.apps,
+            expanded: st.pin_gap_on(self.m.id).filter(|_| !self.ctx.compact_gap).map(|i| i.min(self.ctx.apps)),
+        });
         let mut v: Vec<_> = vec![];
         if self.side != Side::Here && !self.cover.blocks_edge() {
             let y = edge_row(st.cfg.bar.edge, self.m.h);
@@ -935,19 +953,13 @@ impl Overlay {
         }
         let _ = self.touch.at(x * self.scale, if st.cfg.bar.edge == Edge::Bottom { self.m.h as f32 } else { 0.0 }, time);
     }
-    /// An island rises to meet the pointer.
-    pub fn lift(&self, st: &State, i: Island, up: bool, motion: Motion) {
-        let Some(s) = self.surface(Slot::Bar(i)).filter(|s| i != Island::Apps && (!up || matches!(s.what, What::Island(_)))) else { return };
-        let dy = if st.cfg.bar.edge == Edge::Bottom { -3.0 } else { 3.0 } * self.scale;
-        let _ = s.glass.lift(if up && !motion.reduced { dy.round() } else { 0.0 }, motion.follow());
-    }
     /// Would something of this size show here, with the pointer there on the desktop?
     pub fn touches(&self, (w, h): (f32, f32), at: (i32, i32)) -> bool {
         // As it leans, it takes a little more.
         let (x, y, r) = (at.0 - self.m.x, at.1 - self.m.y, (w.max(h) * self.scale) as i32 + 40);
         x > -r && x < self.m.w + r && y > -r && y < self.m.h + r
     }
-    /// Something of the stash hangs on the pointer. Screens next to each other show their part of it.
+    /// A Start icon or stash item follows the pointer across displays.
     pub fn hold(&mut self, motion: Motion, b: &Bitmap, size: (f32, f32), at: (i32, i32), lean: f32) -> Result<()> {
         let k = self.scale;
         if self.held.is_none() {
@@ -1101,6 +1113,99 @@ fn plan_thumbs(list: &[(isize, Rect)], shown: bool, pending_at: Option<Instant>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_hiding_leaves_other_displays_and_video_controls_alone() {
+        let mut g = Games { hide_bar: true, all_screens: false, allow_reveal: false, ..Default::default() };
+        let game = Cover::for_screen(&g, true, true, true);
+        assert!(game.in_game() && game.blocks_edge());
+        assert_eq!(Cover::for_screen(&g, true, false, false), Cover::Free);
+        assert_eq!(Cover::for_screen(&g, true, false, true), Cover::Fullscreen);
+        g.all_screens = true;
+        assert_eq!(Cover::for_screen(&g, true, false, false), game);
+        g.allow_reveal = true;
+        for cover in [Cover::for_screen(&g, true, true, true), Cover::for_screen(&g, true, false, false)] {
+            assert!(cover.in_game() && !cover.blocks_edge());
+        }
+        assert!(Cover::for_screen(&g, true, false, true).blocks_edge());
+        // Without Game Mode, all fullscreen windows have the usual video behaviour.
+        assert_eq!(Cover::for_screen(&g, false, false, true), Cover::Fullscreen);
+        assert_eq!(Cover::for_screen(&g, false, false, false), Cover::Free);
+    }
+
+    #[test]
+    fn game_hide_override_can_change_while_the_game_stays_fullscreen() {
+        let mut g = Games { hide_bar: false, all_screens: true, allow_reveal: false, ..Default::default() };
+        assert_eq!(Cover::for_screen(&g, true, true, true), Cover::Free);
+        assert_eq!(Cover::for_screen(&g, true, false, false), Cover::Free);
+        assert_eq!(Cover::for_screen(&g, true, false, true), Cover::Fullscreen);
+        g.hide_bar = true;
+        assert!(Cover::for_screen(&g, true, true, true).blocks_edge());
+        g.allow_reveal = true;
+        assert!(!Cover::for_screen(&g, true, true, true).blocks_edge());
+        g.allow_reveal = false;
+        assert!(Cover::for_screen(&g, true, true, true).blocks_edge());
+    }
+
+    #[test]
+    fn hidden_bar_requires_the_last_physical_pixel_on_the_right_monitor() {
+        let m = Monitor { id: 2, name: String::new(), x: -1920, y: -1080, w: 1920, h: 1080, scale: 2.0, primary: false };
+        assert_eq!(edge_depth(&m, Edge::Bottom, (-1, -1)), Some(0));
+        assert_eq!(edge_depth(&m, Edge::Bottom, (-1, -2)), Some(1));
+        assert_eq!(edge_depth(&m, Edge::Bottom, (-1, 0)), None);
+        assert_eq!(edge_depth(&m, Edge::Bottom, (0, -1)), None);
+        assert_eq!(edge_depth(&m, Edge::Top, (-1920, -1080)), Some(0));
+        assert_eq!(edge_depth(&m, Edge::Top, (-1920, -1079)), Some(1));
+        assert_eq!(edge_depth(&m, Edge::Top, (-1921, -1080)), None);
+    }
+    #[test]
+    fn calendar_follows_the_clicked_button_on_each_monitor() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        let sh = Gfx::fonts().unwrap();
+        let mut ctx = Ctx { compact_gap: false, monitor: 7, w: 1920.0, h: 1080.0, apps: 0 };
+        let home = Panel::new(What::Home, 7, Rect::default());
+        let button = rect(1334.0, 1030.0, 98.0, 32.0);
+        let clock = Panel::from_button(What::Home, 7, Slot::Bar(Island::Status), button);
+        let pill = Panel::from_button(What::Home, 7, Slot::Bar(Island::Pill), rect(480.0, 1024.0, 188.0, 44.0));
+        assert!(home.same_target(&pill));
+        assert!(!clock.same_target(&pill));
+        assert!(!pill.same_target(&clock));
+        assert!(clock.same_target(&Panel::from_button(What::Home, 7, Slot::Bar(Island::Status), button.offset(6.0, 0.0))));
+        assert!(!clock.same_target(&Panel::from_button(What::Home, 8, Slot::Bar(Island::Status), button)));
+        st.cfg.bar.floating_panels = false;
+        for centered in [true, false] {
+            st.cfg.bar.center_apps = centered;
+            st.cfg.bar.order = vec![Island::Pill, Island::Apps, Island::Status];
+            for (p, owner) in [(&clock, Island::Status), (&pill, Island::Pill), (&home, Island::Pill)] {
+                let grown = p.grows_from(&st).unwrap();
+                assert_eq!(grown, owner);
+                let size = views::size(&st, &sh, ctx, &p.what);
+                let row = layout::islands(&st, &sh, &mut ctx, Some((grown, size)));
+                let r = row.iter().find(|(i, _)| *i == owner).unwrap().1;
+                assert_eq!((r.w, r.h), size);
+                assert!(row.iter().filter(|(i, _)| *i != owner).all(|(_, r)| r.h < size.1));
+            }
+        }
+        st.cfg.bar.floating_panels = true;
+        for p in [&clock, &pill] {
+            assert_eq!(p.grows_from(&st), None);
+            assert_eq!(layout::popover(&st, ctx, p.from, views::size(&st, &sh, ctx, &p.what)).cx(), p.from.cx());
+        }
+        assert_eq!(clock.from, button);
+    }
+    #[test]
+    fn quick_subpages_share_their_toggle_but_home_and_weather_do_not() {
+        let main = Panel::from_button(What::Quick(Quick::Main), 3, Slot::Bar(Island::Status), Rect::default());
+        let inputs = Panel::from_button(What::Quick(Quick::Inputs), 3, Slot::Bar(Island::Privacy), Rect::default());
+        assert_eq!(inputs.anchor, Some(Island::Privacy));
+        assert!(!main.same_target(&inputs));
+        assert!(main.same_target(&Panel::new(What::Quick(Quick::Sound), 3, Rect::default())));
+        assert!(!main.same_target(&Panel::from_button(What::Home, 3, Slot::Bar(Island::Status), Rect::default())));
+        let forecast = Panel::from_button(What::Weather, 3, Slot::Bar(Island::Pill), Rect::default());
+        assert!(!forecast.same_target(&Panel::from_button(What::Weather, 3, Slot::Bar(Island::Status), Rect::default())));
+        assert!(!forecast.can_expand());
+    }
     #[test]
     fn refreshes_do_not_starve_pending_window_previews() {
         let t0 = Instant::now();
