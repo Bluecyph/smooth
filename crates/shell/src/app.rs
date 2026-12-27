@@ -48,6 +48,10 @@ pub enum Tick {
     Tip,
     /// The pointer left a preview.
     Unhover,
+    /// A file being dragged has rested on an app or window preview.
+    FileHover,
+    /// The pointer can move within a single OLE window without another DragOver.
+    FilePointer,
     /// Nothing has come of what was started.
     Passing,
     /// Put what was chosen where the user was writing.
@@ -220,6 +224,7 @@ pub struct App {
     /// Parts of a wheel step not used yet.
     pub turned: i32,
     pub grab: crate::input::Grab,
+    pub file_drag: Option<crate::input::FileDrag>,
     pub focus_tray: bool,
     pub focus: Option<(isize, Slot, Place)>,
     /// What the place with the focus is called.
@@ -340,6 +345,7 @@ impl App {
             key_used: false,
             turned: 0,
             grab: crate::input::Grab::None,
+            file_drag: None,
             focus_tray: false,
             focus: None,
             focus_name: String::new(),
@@ -662,6 +668,8 @@ impl App {
             }
             Tick::Cover => taskbar::cover_again(),
             Tick::Tip => self.show_tip(),
+            Tick::FileHover => self.file_hovered(),
+            Tick::FilePointer => self.check_file_pointer(),
             Tick::Unhover => {
                 if self.soft {
                     self.close(false);
@@ -775,7 +783,7 @@ impl App {
     /// Mouse motion need not invalidate the bar. Reconcile the animation both on
     /// pointer events and after the page or its visibility changes.
     pub fn sync_idle_twinkle(&mut self) {
-        let allowed = self.visible && !self.game && matches!(self.grab, crate::input::Grab::None);
+        let allowed = self.visible && !self.game && self.file_drag.is_none() && matches!(self.grab, crate::input::Grab::None);
         let period = if allowed && crate::views::bar::animated_idle(&self.st) { self.motion.twinkle() } else { Duration::ZERO };
         for s in &mut self.screens {
             if let Some((_, pill)) = s.bar.iter_mut().find(|(i, _)| *i == Island::Pill) {
@@ -802,6 +810,10 @@ impl App {
                     }
                 }
                 self.active = on;
+                if !on && matches!(self.grab, crate::input::Grab::StartPin(..)) {
+                    win::capture(None);
+                    self.let_go();
+                }
                 if self.tray_menu.is_some() {
                     self.tray_foreground(false);
                     return;
@@ -860,6 +872,9 @@ impl App {
             Ev::Visible(on) => {
                 self.screen_time();
                 self.visible = on;
+                if !on {
+                    self.stop_file_drag();
+                }
                 self.dirty |= topic::CLOCK;
             }
             Ev::Power => {
@@ -890,6 +905,11 @@ impl App {
             Ev::Call(Call::Quit) => self.quit(),
             Ev::Call(Call::Show) => self.open(What::Settings(Page::General), None, None),
             Ev::Drop(h, files, text) => self.dropped(h, files, text),
+            Ev::Pin(h, at, targets) => self.pin_dropped(h, at, targets),
+            Ev::PinRejected(h) => {
+                self.dragged(h, None);
+                self.say(tr("Couldn’t pin this item"), tr("Drop a local app, an app shortcut or a web link."));
+            }
             Ev::Drag(h, at) => self.dragged(h, at),
             Ev::Ask(h, n, a) => self.asked(h, n, a),
             e => self.input(e),
@@ -1368,9 +1388,6 @@ impl App {
         for m in self.monitors() {
             self.screens.push(Overlay::new(&self.gfx, &self.st, &m)?);
         }
-        for s in &self.screens {
-            crate::drop::accept(s.input);
-        }
         self.st.monitor = self.screens.first().map_or(0, |s| s.m.id);
         self.st.main = self.st.monitor;
         let px = if self.screens.iter().any(|s| s.scale > 1.55) { 96 } else { 64 };
@@ -1410,6 +1427,7 @@ impl App {
         self.windows();
     }
     pub fn start_over(&mut self) {
+        self.stop_file_drag();
         let settings = self.shown.settings.take();
         let scroll = settings.as_ref().and_then(|p| self.screen(p.monitor)?.surface(Slot::Settings)).map_or(self.shown.settings_scroll, |s| s.scroll_offset());
         self.timers.retain(|(t, _)| !matches!(t, Tick::Reveal(_)));
@@ -1726,6 +1744,7 @@ impl App {
 
     /// Show as much of the bar on each screen as is wanted there.
     pub fn aside(&mut self) {
+        let pinning = matches!(self.grab, crate::input::Grab::StartPin(..));
         for n in 0..self.screens.len() {
             let id = self.screens[n].m.id;
             let s = &self.screens[n];
@@ -1747,7 +1766,7 @@ impl App {
             let side = Side::of(Scene {
                 away,
                 revealed: self.revealed == Some(id),
-                used: panel == Some(false) && !shot || panel.is_none() && menu,
+                used: panel == Some(false) && !shot || panel.is_none() && menu || pinning && !full,
                 middle: panel == Some(true) || cargo || self.shown.settings.as_ref().is_some_and(|p| p.monitor == id) || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id),
                 news: !self.game && (pointed || shot || self.news(full)),
             });

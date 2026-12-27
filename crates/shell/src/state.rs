@@ -372,6 +372,8 @@ pub struct State {
     pub attention: HashSet<isize>,
     pub tasks: Vec<Task>,
     pub order: Vec<String>,
+    /// Display and insertion point while dragging a shortcut over the bar.
+    pub pin_gap: Option<(isize, usize)>,
     pub taskbar_pins: Vec<String>,
     /// Explorer's last reported multi-monitor app-button preference.
     pub windows_button_mode: Option<u32>,
@@ -468,6 +470,7 @@ impl State {
             agents: None,
             tasks: vec![],
             order: vec![],
+            pin_gap: None,
             taskbar_pins: vec![],
             windows_button_mode: None,
             shortcuts: vec![],
@@ -601,6 +604,9 @@ impl State {
     }
     pub fn pins(&self) -> &[String] {
         self.cfg.bar.pins.as_deref().unwrap_or(&self.taskbar_pins)
+    }
+    pub fn pin_gap_on(&self, monitor: isize) -> Option<usize> {
+        self.pin_gap.filter(|(m, _)| *m == monitor).map(|(_, i)| i)
     }
     /// One bar must still offer every window. If Explorer has no saved choice,
     /// keep the pins and all windows on the main display, and local windows elsewhere.

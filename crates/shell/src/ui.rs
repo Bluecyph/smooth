@@ -119,7 +119,7 @@ pub struct Spot {
     pub value: f32,
     /// Shown in a bubble while hovering.
     pub tip: Option<String>,
-    /// Can be dragged along the bar.
+    /// An app that can be dragged onto or along the bar.
     pub drag: Option<String>,
     /// Something of the stash that can be dragged into other programs.
     pub take: Option<u64>,
@@ -218,6 +218,8 @@ pub struct Ui<'a, 'p> {
 pub struct Ctx {
     /// How many app buttons fit in the bar.
     pub apps: usize,
+    /// Show an insertion line instead of displacing icons on a full row.
+    pub compact_gap: bool,
     pub monitor: isize,
     pub w: f32,
     pub h: f32,
