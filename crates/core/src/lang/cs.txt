@@ -562,3 +562,6 @@ Saving to Liked Songs… = Ukládání do oblíbených skladeb…
 Open Spotify and try again = Otevřete Spotify a zkuste to znovu
 Check Liked Songs in Spotify = Zkontrolujte oblíbené skladby ve Spotify
 Open Spotify to check Liked Songs = Otevřete Spotify a zkontrolujte oblíbené skladby
+Website icons = Ikony webů
+Ask pinned sites for icons without sending the page address = Získávat ikony z připnutých webů bez odeslání adresy stránky
+Icons are saved on this PC. Smooth checks GitHub for updates unless disabled. Optional connections include weather, calendars and public GitHub contributions. Web searches open in your browser. = Ikony se ukládají na tento počítač. Smooth kontroluje aktualizace na GitHubu, pokud to nevypnete. Volitelně se připojuje ke službě počasí, kalendářům a veřejné aktivitě na GitHubu. Vyhledávání na webu se otevře v prohlížeči.

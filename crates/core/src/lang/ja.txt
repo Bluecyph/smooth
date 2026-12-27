@@ -564,3 +564,6 @@ Saving to Liked Songs… = 「お気に入りの曲」に追加中…
 Open Spotify and try again = Spotify を開いてから、もう一度お試しください
 Check Liked Songs in Spotify = Spotify で「お気に入りの曲」を確認
 Open Spotify to check Liked Songs = Spotify を開いて「お気に入りの曲」を確認
+Website icons = ウェブサイトのアイコン
+Ask pinned sites for icons without sending the page address = ページのアドレスを送信せずに、ピン留めしたサイトからアイコンを取得します
+Icons are saved on this PC. Smooth checks GitHub for updates unless disabled. Optional connections include weather, calendars and public GitHub contributions. Web searches open in your browser. = アイコンはこの PC に保存されます。更新確認をオフにしない限り、Smooth は GitHub で更新を確認します。天気、カレンダー、GitHub の公開アクティビティの取得は任意です。ウェブ検索はブラウザーで開きます。

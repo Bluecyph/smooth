@@ -36,7 +36,75 @@ fn status(code: u32) -> HRESULT {
 }
 
 /// Not more than about `limit` bytes. `so_far` hears how many there are.
-pub fn fetch(url: &str, limit: usize, mut so_far: impl FnMut(usize)) -> Result<Vec<u8>> {
+pub fn fetch(url: &str, limit: usize, so_far: impl FnMut(usize)) -> Result<Vec<u8>> {
+    request(url, limit, so_far, false)
+}
+
+/// Only conventional HTTPS icon paths. Keep the original page, query, cookies
+/// and authentication out of the request, including when a server redirects.
+pub fn site_icon(host: &str, px: u32) -> Option<crate::image::Pixels> {
+    use std::net::ToSocketAddrs;
+    if !public_name(host) {
+        return None;
+    }
+    let addresses = (host, 443).to_socket_addrs().ok()?;
+    let mut found = false;
+    for addr in addresses {
+        if !public_address(addr.ip()) {
+            return None;
+        }
+        found = true;
+    }
+    if !found {
+        return None;
+    }
+    for path in ["/favicon.ico", "/apple-touch-icon.png"] {
+        match request(&format!("https://{host}{path}"), 512 * 1024, |_| {}, true) {
+            Ok(bytes) => {
+                if let Some(icon) = crate::image::decode_site_icon(&bytes, px) {
+                    return Some(icon);
+                }
+            }
+            Err(e) if missing(&e) || (300..400).any(|c| e.code() == status(c)) => continue,
+            Err(_) => break,
+        }
+    }
+    None
+}
+
+/// Return only the name that may be contacted, never the path the user pinned.
+pub fn icon_host(address: &str) -> Option<String> {
+    let normalized = crate::apps::web_url(address)?;
+    let (scheme, rest) = normalized.split_once("://")?;
+    let authority = rest.split_once('/')?.0;
+    let host = authority.strip_suffix(if scheme == "http" { ":80" } else { ":443" }).unwrap_or(authority).trim_end_matches('.');
+    // The bare YouTube host redirects to its canonical www name.
+    let host = if host == "youtube.com" { "www.youtube.com" } else { host };
+    public_name(host).then(|| host.to_owned())
+}
+
+fn public_name(host: &str) -> bool {
+    let Some((_, last)) = host.rsplit_once('.') else { return false };
+    host.len() <= 253
+        && host.split('.').all(|s| !s.is_empty() && s.len() <= 63 && !s.starts_with('-') && !s.ends_with('-') && s.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'))
+        && last.bytes().any(|c| c.is_ascii_lowercase())
+        && !matches!(last, "local" | "internal" | "localhost" | "localdomain" | "lan" | "home" | "arpa" | "test" | "invalid" | "example" | "onion" | "corp")
+}
+fn public_address(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v) => {
+            let [a, b, ..] = v.octets();
+            a != 0 && a < 224 && !v.is_private() && !v.is_loopback() && !v.is_link_local() && !v.is_documentation() && !(a == 100 && (64..=127).contains(&b)) && !(a == 198 && (b == 18 || b == 19))
+        }
+        IpAddr::V6(v) => {
+            let [a, b, ..] = v.segments();
+            (a & 0xe000) == 0x2000 && (a, b) != (0x2001, 0xdb8) && (a & 0xfff0) != 0x3ff0
+        }
+    }
+}
+
+fn request(url: &str, limit: usize, mut so_far: impl FnMut(usize), icon: bool) -> Result<Vec<u8>> {
     unsafe {
         let wide: Vec<u16> = url.encode_utf16().collect();
         // A length of 0 tells WinHTTP to look for a terminating NUL, which wide does not have.
@@ -55,10 +123,19 @@ pub fn fetch(url: &str, limit: usize, mut so_far: impl FnMut(usize)) -> Result<V
         let path = HSTRING::from_wide(&request_path(&wide[after..]));
         let agent = HSTRING::from(concat!("Smooth/", env!("CARGO_PKG_VERSION")));
         let s = Handle::new(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0))?;
-        WinHttpSetTimeouts(s.0, 5000, 5000, 5000, 10000)?;
+        if icon {
+            WinHttpSetTimeouts(s.0, 2500, 2500, 2500, 3500)?;
+        } else {
+            WinHttpSetTimeouts(s.0, 5000, 5000, 5000, 10000)?;
+        }
         // No compression: with it, reading fails on some machines, and the documents are small.
         let c = Handle::new(WinHttpConnect(s.0, &host, u.nPort, 0))?;
         let r = Handle::new(WinHttpOpenRequest(c.0, w!("GET"), &path, None, None, std::ptr::null(), WINHTTP_FLAG_SECURE))?;
+        if icon {
+            let disabled = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
+            WinHttpSetOption(Some(r.0), WINHTTP_OPTION_DISABLE_FEATURE, Some(&disabled.to_ne_bytes()))?;
+            WinHttpSetOption(Some(r.0), WINHTTP_OPTION_AUTOLOGON_POLICY, Some(&WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH.to_ne_bytes()))?;
+        }
         WinHttpSendRequest(r.0, None, None, 0, 0, 0)?;
         WinHttpReceiveResponse(r.0, std::ptr::null_mut())?;
         let (mut code, mut n) = (0u32, 4u32);
@@ -73,6 +150,9 @@ pub fn fetch(url: &str, limit: usize, mut so_far: impl FnMut(usize)) -> Result<V
             WinHttpReadData(r.0, b.as_mut_ptr() as _, b.len() as u32, &mut n)?;
             if n == 0 || out.len() > limit {
                 break;
+            }
+            if icon && out.len() + n as usize > limit {
+                return Err(E_INVALIDARG.into());
             }
             out.extend_from_slice(&b[..n as usize]);
             so_far(out.len());
@@ -119,5 +199,28 @@ mod tests {
     fn only_https_is_fetched() {
         assert!(fetch("http://example.com/a", 10, |_| {}).is_err());
         assert!(fetch("", 10, |_| {}).is_err());
+    }
+    #[test]
+    fn website_icons_use_only_the_validated_host() {
+        assert_eq!(icon_host("https://YouTube.com/watch?v=123#abc").as_deref(), Some("www.youtube.com"));
+        assert_eq!(icon_host("https://WWW.Example.COM:443/private?q=secret").as_deref(), Some("www.example.com"));
+        assert_eq!(icon_host("http://a.b.example.com:80").as_deref(), Some("a.b.example.com"));
+        for url in [
+            "file:///C:/example",
+            "http://localhost:8080",
+            "http://127.0.0.1",
+            "http://[::1]/",
+            "https://router.lan",
+            "https://user@example.com/",
+            "https://host.internal/",
+            "https://example.com:5555/",
+            "https://dev/",
+            "https://example.com\\@localhost/",
+        ] {
+            assert_eq!(icon_host(url), None, "{url}");
+        }
+        for addr in ["0.0.0.0", "127.0.0.1", "192.168.0.1", "172.18.0.3", "10.0.0.1", "100.64.0.5", "169.254.169.254", "::1", "fd00::2", "fe80::1", "::ffff:127.0.0.1"] {
+            assert!(!public_address(addr.parse().unwrap()), "{addr}");
+        }
     }
 }

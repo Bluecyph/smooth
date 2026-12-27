@@ -41,7 +41,7 @@ pub enum Msg {
     Dragged,
     /// It has been let go; `true` when somebody took it.
     Taken(bool),
-    Icon(String, Option<Pixels>),
+    Icon(String, Option<Pixels>, Option<u64>),
     /// The id and the name of an app that is gone, or what went wrong.
     Uninstalled(String, String, Result<(), String>),
     Apps(Vec<os::apps::App>),
@@ -118,23 +118,54 @@ pub fn spotify(link: &Link) -> Sender<(os::spotify::Song, Option<Instant>)> {
 }
 
 /// Loads pictures. Windows takes some 35 ms for one icon of a store app, hence several threads.
-pub struct Loader(Sender<(String, Option<isize>)>);
+pub struct Loader {
+    local: Sender<(String, Option<isize>, Option<u64>)>,
+    sites: Sender<(String, u64)>,
+    generation: Arc<AtomicU64>,
+}
 impl Loader {
     pub fn new(link: &Link) -> Loader {
-        let (tx, rx) = channel::<(String, Option<isize>)>();
+        let (local, rx) = channel::<(String, Option<isize>, Option<u64>)>();
         let rx = Arc::new(Mutex::new(rx));
         for _ in 0..4 {
             let (rx, link) = (rx.clone(), link.clone());
             thread("pictures", move || loop {
-                let Ok((key, window)) = rx.lock().unwrap().recv() else { return };
+                let Ok((key, window, generation)) = rx.lock().unwrap().recv() else { return };
                 let p = crate::icons::load(&key, window);
-                link.send(Msg::Icon(key, p));
+                link.send(Msg::Icon(key, p, generation));
             });
         }
-        Loader(tx)
+        // Slow sites must never occupy the pool used for apps and the Start menu.
+        // A single writer also lets different pages share one cached icon.
+        let (sites, incoming) = channel::<(String, u64)>();
+        let generation = Arc::new(AtomicU64::new(0));
+        let (epoch, link) = (generation.clone(), link.clone());
+        thread("website icons", move || {
+            let folder = data_dir().join("site-icons");
+            while let Ok((key, id)) = incoming.recv() {
+                if epoch.load(SeqCst) != id {
+                    continue;
+                }
+                let p = crate::icons::pinned_icon(&key, &folder).or_else(|| crate::icons::load(&key, None));
+                link.send(Msg::Icon(key, p, Some(id)));
+            }
+        });
+        Loader { local, sites, generation }
     }
-    pub fn load(&self, key: String, window: Option<isize>) {
-        let _ = self.0.send((key, window));
+    pub fn reset_sites(&self) {
+        self.generation.fetch_add(1, SeqCst);
+    }
+    pub fn current(&self, generation: Option<u64>) -> bool {
+        generation.is_none_or(|id| id == self.generation.load(SeqCst))
+    }
+    pub fn load(&self, key: String, window: Option<isize>, site: bool) {
+        let generation = self.generation.load(SeqCst);
+        if site {
+            let _ = self.sites.send((key, generation));
+        } else {
+            let tracked = crate::icons::site_candidate(&key).then_some(generation);
+            let _ = self.local.send((key, window, tracked));
+        }
     }
 }
 

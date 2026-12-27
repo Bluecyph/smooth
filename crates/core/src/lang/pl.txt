@@ -381,6 +381,9 @@ Login codes are forgotten when Smooth closes, unless you pin one. Notifications 
 Remember what I copy = Zapamiętuj, co kopiuję
 Passwords from password managers are always skipped = Hasła z menedżerów haseł są zawsze pomijane
 What goes online = Co łączy się z internetem
+Website icons = Ikony stron
+Ask pinned sites for icons without sending the page address = Pobieraj ikony przypiętych witryn bez przesyłania adresu podstrony
+Icons are saved on this PC. Smooth checks GitHub for updates unless disabled. Optional connections include weather, calendars and public GitHub contributions. Web searches open in your browser. = Ikony są zapisywane na tym komputerze. Smooth sprawdza aktualizacje na GitHubie, chyba że to wyłączysz. Opcjonalne połączenia obejmują pogodę, kalendarze i publiczną aktywność na GitHubie. Wyszukiwania otwierają się w przeglądarce.
 Your data = Twoje dane
 Open folder = Otwórz folder
 Version = Wersja

@@ -125,6 +125,81 @@ pub fn decode(bytes: &[u8], max: u32) -> Result<Pixels> {
         copy_out(&f, &d.GetFrame(0)?.cast()?, max)
     }
 }
+const SITE_ICON_LIMIT: usize = 512 * 1024;
+const SITE_ICON_EDGE: u32 = 1024;
+
+fn png_size(data: &[u8]) -> Option<(u32, u32)> {
+    let header = data.strip_prefix(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")?;
+    let width = u32::from_be_bytes(header.get(..4)?.try_into().ok()?);
+    let height = u32::from_be_bytes(header.get(4..8)?.try_into().ok()?);
+    (width > 0 && height > 0 && width.max(height) <= SITE_ICON_EDGE).then_some((width, height))
+}
+
+/// Reject oversized images before creating a decoder. An ICO can wrap several
+/// independent PNGs or bitmaps, each with its own dimensions and offsets.
+fn site_decoder(bytes: &[u8]) -> Option<GUID> {
+    if bytes.len() > SITE_ICON_LIMIT {
+        return None;
+    }
+    if png_size(bytes).is_some() {
+        return Some(CLSID_WICPngDecoder);
+    }
+    let ico = bytes.strip_prefix(b"\0\0\x01\0")?;
+    let count = u16::from_le_bytes(ico.get(..2)?.try_into().ok()?) as usize;
+    if !(1..=16).contains(&count) {
+        return None;
+    }
+    let end = 6 + count * 16;
+    let read = |v: &[u8]| Some(u32::from_le_bytes(v.try_into().ok()?));
+    for entry in bytes.get(6..end)?.chunks_exact(16) {
+        let start = read(&entry[12..16])? as usize;
+        let len = read(&entry[8..12])? as usize;
+        if start < end || len < 40 {
+            return None;
+        }
+        let frame = bytes.get(start..start.checked_add(len)?)?;
+        if let Some((w, h)) = png_size(frame) {
+            if w.max(h) > 256 {
+                return None;
+            }
+        } else {
+            // A DIB icon stores the XOR bitmap and AND mask one above the other.
+            let header = read(&frame[..4])? as usize;
+            if !matches!(header, 40 | 108 | 124) || header > len || !(1..=256).contains(&read(&frame[4..8])?) || !(1..=512).contains(&read(&frame[8..12])?) {
+                return None;
+            }
+        }
+    }
+    Some(CLSID_WICIcoDecoder)
+}
+
+/// Decode an untrusted favicon using only the Windows PNG and ICO codecs.
+/// Prefer the largest icon frame. A common first frame is only 16 pixels wide.
+pub fn decode_site_icon(bytes: &[u8], max: u32) -> Option<Pixels> {
+    let codec = site_decoder(bytes)?;
+    unsafe {
+        let f = wic().ok()?;
+        let s = f.CreateStream().ok()?;
+        s.InitializeFromMemory(bytes).ok()?;
+        let d: IWICBitmapDecoder = CoCreateInstance(&codec, None, CLSCTX_INPROC_SERVER).ok()?;
+        d.Initialize(&s, WICDecodeMetadataCacheOnDemand).ok()?;
+        let mut best: Option<(u32, IWICBitmapFrameDecode)> = None;
+        for i in 0..d.GetFrameCount().ok()?.min(16) {
+            let frame = d.GetFrame(i).ok()?;
+            let (mut w, mut h) = (0, 0);
+            frame.GetSize(&mut w, &mut h).ok()?;
+            if w == 0 || h == 0 || w.max(h) > SITE_ICON_EDGE {
+                return None;
+            }
+            if best.as_ref().is_none_or(|(size, _)| w.min(h) > *size) {
+                best = Some((w.min(h), frame));
+            }
+        }
+        let icon = copy_out(&f, &best?.1.cast().ok()?, max).ok()?;
+        icon.bgra.chunks_exact(4).any(|p| p[3] != 0).then(|| trim(icon))
+    }
+}
+
 pub fn save_png(path: &std::path::Path, p: &Pixels) -> Result<()> {
     unsafe {
         let f = wic()?;
@@ -233,6 +308,61 @@ pub fn trim(p: Pixels) -> Pixels {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Two-by-two opaque red RGBA PNG.
+    const RED: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0, 114, 182, 13, 36, 0, 0, 0, 17, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240, 31, 132,
+        25, 96, 12, 0, 71, 202, 7, 249, 103, 89, 110, 183, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    fn two_icons() -> Vec<u8> {
+        let mut out = vec![0, 0, 1, 0, 2, 0];
+        out.resize(38, 0);
+        for (entry, width, color) in [(6, 16u32, [255, 0, 0, 255]), (22, 64, [0, 0, 255, 255])] {
+            let start = out.len();
+            out[entry..entry + 8].copy_from_slice(&[width as u8, width as u8, 0, 0, 1, 0, 32, 0]);
+            out.extend([40, width, width * 2, 0x00200001, 0, 0, 0, 0, 0, 0].into_iter().flat_map(u32::to_le_bytes));
+            out.extend(color.repeat((width * width) as usize));
+            out.resize(out.len() + (width.div_ceil(32) * 4 * width) as usize, 0);
+            let len = (out.len() - start) as u32;
+            out[entry + 8..entry + 12].copy_from_slice(&len.to_le_bytes());
+            out[entry + 12..entry + 16].copy_from_slice(&(start as u32).to_le_bytes());
+        }
+        out
+    }
+    #[test]
+    fn site_icons_select_the_larger_frame_and_reject_transparent_images() {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap() };
+        let ico = two_icons();
+        let full = decode_site_icon(&ico, 64).unwrap();
+        assert_eq!((full.w, full.h), (64, 64));
+        assert_eq!(full.bgra, [0, 0, 255, 255].repeat(64 * 64));
+        let small = decode_site_icon(&ico, 24).unwrap();
+        assert_eq!((small.w, small.h), (24, 24));
+        assert_eq!(decode_site_icon(RED, 64).unwrap().bgra, [0, 0, 255, 255].repeat(4));
+        let mut wrapped = vec![0, 0, 1, 0, 1, 0, 2, 2, 0, 0, 1, 0, 32, 0, RED.len() as u8, 0, 0, 0, 22, 0, 0, 0];
+        wrapped.extend_from_slice(RED);
+        assert_eq!(decode_site_icon(&wrapped, 64), decode_site_icon(RED, 64));
+        let mut clear = RED.to_vec();
+        clear[47..62].copy_from_slice(&[192, 0, 194, 12, 48, 6, 0, 41, 232, 3, 253, 1, 58, 99, 126]);
+        assert!(decode(&clear, 64).is_ok());
+        assert!(decode_site_icon(&clear, 64).is_none());
+        unsafe { CoUninitialize() };
+    }
+    #[test]
+    fn invalid_site_icons_fail_before_decoding() {
+        for bad in [b"<html>".as_slice(), b"<svg/>", b"\0\0\x01\0\xff\xff", &RED[..22]] {
+            assert!(site_decoder(bad).is_none());
+        }
+        let mut png = RED.to_vec();
+        png[16..20].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(site_decoder(&png).is_none());
+        let mut ico = two_icons();
+        assert!(site_decoder(&ico[..ico.len() - 1]).is_none());
+        ico[42..46].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(site_decoder(&ico).is_none());
+        let mut big = RED.to_vec();
+        big.resize(SITE_ICON_LIMIT + 1, 0);
+        assert!(site_decoder(&big).is_none());
+    }
     #[test]
     fn trimming_keeps_the_drawing() {
         let mut p = Pixels { w: 32, h: 32, bgra: vec![0; 32 * 32 * 4] };

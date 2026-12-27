@@ -231,8 +231,14 @@ fn behind(id: &str) -> (String, String) {
 
 /// The icon of an app id or of any file. `px` is the wanted size in pixels.
 pub fn icon(id: &str, px: i32) -> Option<Pixels> {
+    if website_name(id).is_some() {
+        return None;
+    }
     if let Some(app) = id.strip_prefix(STEAM) {
         return steam_icon(app, px);
+    }
+    if id.contains(['\\', '/']) && extension(id, "lnk") {
+        return shortcut_icon(id, px);
     }
     unsafe {
         let it = item(id).ok()?;
@@ -257,16 +263,31 @@ fn drawn(it: &IShellItem, px: i32) -> Option<Pixels> {
         let x: IExtractIconW = it.BindToHandler(None, &BHID_SFUIObject).ok()?;
         let (mut path, mut index, mut flags) = ([0u16; 1024], 0, 0);
         x.GetIconLocation(GIL_FORSHELL, &mut path, &mut index, &mut flags).ok()?;
-        let mut h = HICON::default();
         if flags & GIL_NOTFILENAME == 0 {
-            SHDefExtractIconW(PCWSTR(path.as_ptr()), index, 0, Some(&mut h), None, px as u32).ok().ok()?;
-        } else {
-            x.Extract(PCWSTR(path.as_ptr()), index as u32, Some(&mut h), None, px as u32).ok()?;
+            return file_icon(&path, index, px);
         }
-        let p = image::from_hicon(h);
-        let _ = DestroyIcon(h);
-        p
+        let mut h = HICON::default();
+        x.Extract(PCWSTR(path.as_ptr()), index as u32, Some(&mut h), None, px as u32).ok()?;
+        take_icon(h)
     }
+}
+fn file_icon(path: &[u16], index: i32, px: i32) -> Option<Pixels> {
+    if !path.contains(&0) {
+        return None;
+    }
+    unsafe {
+        let mut h = HICON::default();
+        SHDefExtractIconW(PCWSTR(path.as_ptr()), index, 0, Some(&mut h), None, px as u32).ok().ok()?;
+        take_icon(h)
+    }
+}
+fn take_icon(h: HICON) -> Option<Pixels> {
+    if h.is_invalid() {
+        return None;
+    }
+    let p = image::from_hicon(h);
+    let _ = unsafe { DestroyIcon(h) };
+    p
 }
 /// A small preview of a file: the picture itself, a page, a video frame, or else its icon.
 pub fn preview(path: &str, px: i32) -> Option<Pixels> {
@@ -349,8 +370,308 @@ fn steam_icon(app: &str, px: i32) -> Option<Pixels> {
     }
 }
 
+/// Only a single web address is eligible when the source offers text. In particular,
+/// a path or a command dragged out of a web page is never treated as a file drop.
+pub fn web_url(text: &str) -> Option<String> {
+    let text = text.trim();
+    let (scheme, host, tail) = web_parts(text)?;
+    let slash = if tail.starts_with('/') { "" } else { "/" };
+    let id = format!("{}://{}{slash}{tail}", scheme.to_ascii_lowercase(), host.to_lowercase());
+    (id.len() <= 8192).then_some(id)
+}
+
+/// A local label for a web pin. Keep query strings out of labels.
+pub fn website_name(id: &str) -> Option<&str> {
+    let (_, host, _) = web_parts(id)?;
+    Some(host.strip_prefix("www.").unwrap_or(host))
+}
+
+fn web_parts(url: &str) -> Option<(&str, &str, &str)> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        || url.len() > 8192
+        || rest.contains(['\\', '"', '<', '>'])
+        || rest.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let (authority, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let port = if let Some(addr) = authority.strip_prefix('[') {
+        let (addr, suffix) = addr.split_once(']')?;
+        addr.parse::<std::net::Ipv6Addr>().ok()?;
+        if suffix.is_empty() {
+            None
+        } else {
+            Some(suffix.strip_prefix(':')?)
+        }
+    } else {
+        let (host, port) = authority.split_once(':').map_or((authority, None), |(h, p)| (h, Some(p)));
+        // Reject userinfo, empty labels and encoded or ambiguous separators.
+        let name = host.strip_suffix('.').unwrap_or(host);
+        if name.split('.').any(|s| s.is_empty() || !s.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))) {
+            return None;
+        }
+        port
+    };
+    if let Some(p) = port {
+        if !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().ok()? == 0 {
+            return None;
+        }
+    }
+    Some((scheme, authority, tail))
+}
+
+const SHORTCUT_LIMIT: usize = 64 * 1024;
+
+/// Only the address is used for virtual Internet shortcuts from drag sources.
+pub fn shortcut_url(bytes: &[u8]) -> Option<String> {
+    Some(internet_shortcut(bytes)?.0)
+}
+
+/// Parse the two fields as text only. Never let the shell resolve an IconFile
+/// supplied by a website. Local file drops check the icon path separately.
+fn internet_shortcut(bytes: &[u8]) -> Option<(String, Option<String>)> {
+    if bytes.len() > SHORTCUT_LIMIT {
+        return None;
+    }
+    let wide;
+    let text = if let Some(b) = bytes.strip_prefix(&[0xff, 0xfe]) {
+        if b.len() % 2 != 0 {
+            return None;
+        }
+        wide = String::from_utf16(&b.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect::<Vec<_>>()).ok()?;
+        wide.as_str()
+    } else {
+        std::str::from_utf8(bytes).ok()?.trim_start_matches('\u{feff}')
+    };
+    let mut shortcut = false;
+    let (mut url, mut icon) = (None, None);
+    for line in text.trim_end_matches('\0').lines().map(str::trim) {
+        if line.starts_with('[') {
+            if shortcut && url.is_some() {
+                break;
+            }
+            icon = None;
+            shortcut = line.eq_ignore_ascii_case("[InternetShortcut]");
+        } else if shortcut {
+            if let Some((key, value)) = line.split_once('=') {
+                if url.is_none() && key.trim().eq_ignore_ascii_case("URL") {
+                    url = Some(web_url(value)?);
+                } else if icon.is_none() && key.trim().eq_ignore_ascii_case("IconFile") {
+                    icon = Some(value.trim().to_string());
+                }
+            }
+        }
+    }
+    Some((url?, icon))
+}
+
+/// A dragged path must already name a local file. Leave UNC, device paths, alternate
+/// streams, mapped network drives and cloud-only files alone.
+fn local_file(path: &str) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::{GetDriveTypeW, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN};
+    if path.get(1..3) != Some(":\\") || !path.as_bytes()[0].is_ascii_alphabetic() || path[3..].contains(':') || path.chars().any(char::is_control) {
+        return false;
+    }
+    // Only removable, fixed, optical or RAM disks.
+    let drive = unsafe { GetDriveTypeW(&HSTRING::from(&path[..3])) };
+    if !matches!(drive, 2 | 3 | 5 | 6) {
+        return false;
+    }
+    let offline = FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN;
+    // Walk from the drive down so a directory symlink cannot redirect an icon lookup
+    // to a network share before we check the file itself.
+    let mut at = PathBuf::new();
+    for part in Path::new(path).components() {
+        at.push(part);
+        if matches!(part, std::path::Component::Normal(_)) {
+            let Ok(m) = std::fs::symlink_metadata(&at) else { return false };
+            if m.is_symlink() || m.file_attributes() & offline.0 != 0 {
+                return false;
+            }
+            if m.is_file() {
+                return at == Path::new(path);
+            }
+        }
+    }
+    false
+}
+
+fn extension(path: &str, ext: &str) -> bool {
+    Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+
+/// Read only the stored path and arguments. Resolving a moved shortcut could prompt
+/// or search the network. Keep the link itself for profiles and other launch options.
+fn read_shortcut(path: &str) -> Option<IShellLinkW> {
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        link.cast::<IPersistFile>().ok()?.Load(&HSTRING::from(path), STGM_READ).ok()?;
+        Some(link)
+    }
+}
+
+/// Shell links commonly use a leading variable such as %SystemRoot%.
+/// The expanded path must still pass local_file before we use it.
+fn expand_path(path: &str) -> Option<String> {
+    if let Some(prefix) = path.strip_prefix('%') {
+        let (variable, suffix) = prefix.split_once('%')?;
+        if variable.is_empty() || variable.contains(['=', '\0']) {
+            return None;
+        }
+        Some(format!("{}{suffix}", std::env::var(variable).ok()?))
+    } else {
+        Some(path.to_string())
+    }
+}
+
+fn shortcut_program(link: &IShellLinkW) -> Option<(String, String)> {
+    unsafe {
+        let mut buf = vec![0u16; 32768];
+        link.GetPath(&mut buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32).ok()?;
+        let exe = expand_path(&crate::util::text(&buf))?;
+        if !extension(&exe, "exe") || !local_file(&exe) {
+            return None;
+        }
+        buf[0] = 0;
+        link.GetArguments(&mut buf).ok()?;
+        Some((exe, crate::util::text(&buf)))
+    }
+}
+
+fn local_icon_path(raw: &str, extensions: &[&str]) -> Option<String> {
+    let raw = raw.trim();
+    let path = expand_path(raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(raw))?;
+    (extensions.iter().any(|e| extension(&path, e)) && local_file(&path)).then_some(path)
+}
+
+fn icon_location(link: &IShellLinkW) -> Option<(String, i32)> {
+    unsafe {
+        let mut buf = vec![0u16; 32768];
+        let mut index = 0;
+        link.GetIconLocation(&mut buf, &mut index).ok()?;
+        Some((local_icon_path(&crate::util::text(&buf), &["ico", "dll", "exe"])?, index))
+    }
+}
+
+fn assigned_icon(path: &str, index: i32, px: i32) -> Option<Pixels> {
+    let wide: Vec<_> = path.encode_utf16().chain([0]).collect();
+    let visible = |p: &Pixels| p.bgra.as_chunks::<4>().0.iter().any(|p| p[3] > 12);
+    let ico = || if extension(path, "ico") { image::load(path, px as u32).ok().filter(visible) } else { None };
+    file_icon(&wide, index, px).filter(visible).or_else(ico).map(image::trim)
+}
+
+/// Asking the shell for the link's icon can follow a network path set by the author.
+/// Extract a local icon directly or fall back to the local program's own icon.
+fn shortcut_icon(path: &str, px: i32) -> Option<Pixels> {
+    if !local_file(path) {
+        return None;
+    }
+    let link = read_shortcut(path)?;
+    icon_location(&link).and_then(|(file, index)| assigned_icon(&file, index, px)).or_else(|| icon(&shortcut_program(&link)?.0, px))
+}
+
+/// Only take a single web destination in a recognized browser command.
+/// Never infer a site from arbitrary program arguments, files or search terms.
+fn browser_site(exe: &str, args: &str) -> Option<String> {
+    let browser = Path::new(exe).file_name()?.to_str()?.to_ascii_lowercase();
+    if !matches!(
+        browser.as_str(),
+        "chrome.exe"
+            | "chrome_proxy.exe"
+            | "chromium.exe"
+            | "msedge.exe"
+            | "msedge_proxy.exe"
+            | "brave.exe"
+            | "brave_proxy.exe"
+            | "firefox.exe"
+            | "vivaldi.exe"
+            | "opera.exe"
+            | "librewolf.exe"
+            | "zen.exe"
+    ) || args.trim().is_empty()
+        || args.contains(['\r', '\n', '\0'])
+        || !args.matches('"').count().is_multiple_of(2)
+    {
+        return None;
+    }
+    // The first argument uses different quoting rules. Supply an inert name
+    // so Windows parses quoted URLs and --app="..." as program arguments.
+    let words = unsafe {
+        let mut count = 0;
+        let ptr = CommandLineToArgvW(&HSTRING::from(format!("browser {args}")), &mut count);
+        if ptr.is_null() {
+            return None;
+        }
+        let result = std::slice::from_raw_parts(ptr, count as usize).iter().skip(1).map(|p| p.to_string().ok()).collect::<Option<Vec<_>>>();
+        let _ = LocalFree(Some(HLOCAL(ptr.cast())));
+        result?
+    };
+    let mut site = None;
+    for word in words {
+        if word.starts_with("--profile-directory=") || matches!(word.as_str(), "--new-window" | "-new-window" | "-new-tab" | "-url") {
+            continue;
+        }
+        if site.is_some() {
+            return None;
+        }
+        let (scheme, host, _) = web_parts(word.strip_prefix("--app=").unwrap_or(&word))?;
+        site = Some(web_url(&format!("{scheme}://{host}/"))?);
+    }
+    site
+}
+
+/// Return only the origin for favicon lookup. The original link, including
+/// its browser profile and URL, remains the launch target. A usable explicit
+/// local icon takes precedence over the site and the browser's default icon.
+pub fn shortcut_website(id: &str) -> Option<String> {
+    if !extension(id, "lnk") || !local_file(id) {
+        return None;
+    }
+    let link = read_shortcut(id)?;
+    let (exe, args) = shortcut_program(&link)?;
+    let site = browser_site(&exe, &args)?;
+    if let Some((file, index)) = icon_location(&link) {
+        if (index != 0 || !file.eq_ignore_ascii_case(&exe)) && assigned_icon(&file, index, 64).is_some() {
+            return None;
+        }
+    }
+    Some(site)
+}
+
+/// Convert an Explorer file drop to an ordinary pin. No execution or shell verb on drop.
+pub fn pin_file(path: &str) -> Option<String> {
+    Some(pin_file_with_icon(path)?.0)
+}
+
+/// Keep the launch target separate from an explicitly chosen local icon.
+/// The icon worker can read a .lnk later without changing app grouping here.
+pub fn pin_file_with_icon(path: &str) -> Option<(String, Option<String>)> {
+    use std::io::Read;
+    if !["exe", "lnk", "url"].iter().any(|ext| extension(path, ext)) || !local_file(path) {
+        return None;
+    }
+    if extension(path, "url") {
+        let mut bytes = Vec::new();
+        std::fs::File::open(path).ok()?.take(SHORTCUT_LIMIT as u64 + 1).read_to_end(&mut bytes).ok()?;
+        let (url, icon) = internet_shortcut(&bytes)?;
+        Some((url, icon.and_then(|raw| local_icon_path(&raw, &["ico"]))))
+    } else if extension(path, "lnk") {
+        let link = read_shortcut(path)?;
+        let (exe, args) = shortcut_program(&link)?;
+        if !args.is_empty() {
+            return Some((path.to_owned(), None));
+        }
+        let custom = icon_location(&link).is_some_and(|(file, index)| index != 0 || !file.eq_ignore_ascii_case(&exe));
+        Some((exe, custom.then(|| path.to_owned())))
+    } else {
+        Some((path.to_owned(), None))
+    }
+}
+
 pub fn launch(id: &str, admin: bool) -> bool {
-    if id.starts_with("steam:") {
+    if website_name(id).is_some() || id.starts_with("steam:") {
         return crate::util::open(id);
     }
     let direct = id.contains(":\\");
@@ -558,6 +879,136 @@ pub fn watch(post: Post<()>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn web_pins_preserve_the_destination_but_label_only_the_site() {
+        let url = web_url(" HTTPS://WWW.Example.com/A%20B?token=Case#Here\r\n").unwrap();
+        assert_eq!(url, "https://www.example.com/A%20B?token=Case#Here");
+        assert_eq!(website_name(&url), Some("example.com"));
+        assert_eq!(web_url("https://example.com"), web_url("https://example.com/"));
+        assert_eq!(web_url("http://[::1]:8080?demo").as_deref(), Some("http://[::1]:8080/?demo"));
+        assert_eq!(website_name("http://localhost:8123/"), Some("localhost:8123"));
+        for bad in [
+            r"C:\Demo\App.exe",
+            "file:///C:/Demo/App.exe",
+            "javascript:alert(1)",
+            "shell:AppsFolder",
+            "https:///empty",
+            "https://a:b@host/",
+            "http://a:70000/",
+            "https://example.org/\nhttps://other.org/",
+            "https://example.org/\" --args",
+            "https://example.org/\0",
+            r"https://example.org\@other.org",
+            "https://../",
+        ] {
+            assert!(web_url(bad).is_none(), "{bad:?}");
+        }
+    }
+    #[test]
+    fn only_read_the_web_address_from_internet_shortcuts() {
+        let text = "\u{feff}[Other]\r\nURL=https://wrong.org\r\n[internetshortcut]\r\nIconFile=\\\\host\\share\\icon.ico\r\nUrl = https://Example.org/Path\0";
+        let wide: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for data in [text.as_bytes(), wide.as_slice()] {
+            assert_eq!(shortcut_url(data).as_deref(), Some("https://example.org/Path"));
+        }
+        assert!(shortcut_url(b"[InternetShortcut]\nURL=file:///C:/App.exe").is_none());
+        assert!(shortcut_url(b"[Other]\nURL=https://example.org").is_none());
+        assert!(shortcut_url(&[0xff, 0xfe, 0]).is_none());
+        assert!(shortcut_url(&vec![b'x'; SHORTCUT_LIMIT + 1]).is_none());
+    }
+    #[test]
+    fn dropped_programs_use_their_path_and_profile_shortcuts_keep_their_arguments() {
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let dir = std::env::temp_dir().join(format!("smooth-pin-{}-{}", std::process::id(), crate::util::now()));
+        std::fs::create_dir(&dir).unwrap();
+        let exe = std::env::current_exe().unwrap().to_str().unwrap().to_owned();
+        assert_eq!(pin_file(&exe).as_deref(), Some(exe.as_str()));
+        let link = dir.join("Profile.LNK");
+        write_link(&link, &exe, "", "plain").unwrap();
+        assert!(pin_file(link.to_str().unwrap()).unwrap().eq_ignore_ascii_case(&exe));
+        write_link(&link, &exe, "--profile Example", "profile").unwrap();
+        assert_eq!(pin_file(link.to_str().unwrap()).as_deref(), link.to_str());
+        let url = dir.join("Site.URL");
+        std::fs::write(&url, "[InternetShortcut]\nURL=https://example.com").unwrap();
+        assert_eq!(pin_file(url.to_str().unwrap()).as_deref(), Some("https://example.com/"));
+        write_link(&link, url.to_str().unwrap(), "", "document").unwrap();
+        assert!(pin_file(link.to_str().unwrap()).is_none());
+        for bad in [r"\\server\share\App.exe", r"\\?\C:\App.exe", r"C:\path.txt:App.exe", "missing.exe", "document.pdf", "helper.cmd"] {
+            assert!(pin_file(bad).is_none(), "{bad:?}");
+        }
+        std::fs::remove_file(link).unwrap();
+        std::fs::remove_file(url).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        unsafe { CoUninitialize() };
+    }
+    #[test]
+    fn browser_icons_use_one_explicit_web_origin_only() {
+        for args in [
+            "https://www.YouTube.com",
+            r#""https://www.YouTube.com/watch?v=123#more""#,
+            r#"--app="https://www.YouTube.com/watch?v=1""#,
+            r#"--profile-directory="Profile 1" --app=https://www.YouTube.com/"#,
+        ] {
+            assert_eq!(browser_site(r"C:\Apps\Chrome.exe", args).as_deref(), Some("https://www.youtube.com/"));
+        }
+        assert_eq!(browser_site(r"C:\Apps\firefox.exe", "-new-tab https://example.org:8443/path").as_deref(), Some("https://example.org:8443/"));
+        assert_eq!(browser_site("msedge_proxy.exe", "--app=https://Example.org/help").as_deref(), Some("https://example.org/"));
+        assert!(browser_site(r"C:\Apps\chat.exe", "https://example.org").is_none());
+        for args in
+            ["", "--app-id=123", "file:///c:/file.html", "--app=https://name:secret@example.org/", "https://example.org https://example.net", "--unknown https://example.org", "\"https://example.org"]
+        {
+            assert!(browser_site("msedge.exe", args).is_none(), "{args:?}");
+        }
+    }
+    #[test]
+    fn local_shortcut_icons_keep_launch_identity_and_take_precedence_over_the_site() {
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let dir = std::env::temp_dir().join(format!("smooth-icon-{}-{}", std::process::id(), crate::util::now()));
+        std::fs::create_dir(&dir).unwrap();
+        let ico = dir.join("Custom icon.ICO");
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../shell/res/smooth.ico"), &ico).unwrap();
+        let ico = ico.to_str().unwrap();
+        let url = dir.join("Site.url");
+        let path = url.to_str().unwrap();
+        std::fs::write(path, format!("[InternetShortcut]\nURL=https://Example.org/Path\nIconFile=\"{ico}\"")).unwrap();
+        assert_eq!(pin_file_with_icon(path), Some(("https://example.org/Path".into(), Some(ico.into()))));
+        for bad in [r"\\server\share\icon.ico", r"\\?\C:\icon.ico", "https://example.org/image.ico", r"%SystemRoot%\system32\shell32.dll"] {
+            std::fs::write(path, format!("[InternetShortcut]\nIconFile={bad}\nURL=https://example.org/Path")).unwrap();
+            assert_eq!(pin_file_with_icon(path), Some(("https://example.org/Path".into(), None)));
+        }
+        // An empty file stands in for a browser. No application or URL is opened.
+        let browser = dir.join("chrome.exe");
+        std::fs::write(&browser, []).unwrap();
+        let browser = browser.to_str().unwrap();
+        let path = dir.join("Example.lnk");
+        let id = path.to_str().unwrap();
+        let assign = |resource: &str| unsafe {
+            let link = read_shortcut(id).unwrap();
+            link.SetIconLocation(&HSTRING::from(resource), 0).unwrap();
+            link.cast::<IPersistFile>().unwrap().Save(&HSTRING::from(id), true).unwrap();
+        };
+        write_link(&path, browser, "", "Browser").unwrap();
+        assign(ico);
+        let (target, key) = pin_file_with_icon(id).unwrap();
+        assert!(target.eq_ignore_ascii_case(browser));
+        assert_eq!(key.as_deref(), Some(id));
+        assert_eq!(icon(id, 48).unwrap(), assigned_icon(ico, 0, 48).unwrap());
+        write_link(&path, browser, "--app=https://www.YouTube.com/watch?v=123", "App").unwrap();
+        assert_eq!(pin_file_with_icon(id), Some((id.into(), None)));
+        assert_eq!(shortcut_website(id).as_deref(), Some("https://www.youtube.com/"));
+        assign(ico);
+        assert_eq!(shortcut_website(id), None);
+        std::fs::write(ico, b"invalid icon").unwrap();
+        assert_eq!(shortcut_website(id).as_deref(), Some("https://www.youtube.com/"));
+        assign(r"%SystemRoot%\System32\shell32.dll");
+        assert!(icon(id, 32).is_some());
+        assert_eq!(shortcut_website(id), None);
+        for f in [id, browser, ico, url.to_str().unwrap()] {
+            std::fs::remove_file(f).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+        unsafe { CoUninitialize() };
+    }
     #[test]
     fn a_shortcut_with_arguments_does_not_own_the_program() {
         let a = |n: &str, t: &str| App { id: n.into(), name: n.into(), target: t.into(), ..Default::default() };
