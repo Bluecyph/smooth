@@ -123,6 +123,7 @@ struct Passing {
 pub struct Services {
     pub audio: Sender<audio::Cmd>,
     pub media: Sender<media::Cmd>,
+    pub voice: Sender<os::voice::Cmd>,
     pub net: Sender<net::Cmd>,
     /// While something needs them.
     pub notes: Option<Sender<notify::Cmd>>,
@@ -266,6 +267,7 @@ impl App {
         let to = Services {
             audio: audio::start(link.post(Msg::Sound)),
             media: media::start(link.post(Msg::Track), link.post(Msg::Players)),
+            voice: os::voice::start(st.cfg.bar.call_controls, link.post(Msg::Voice)),
             net: net::start(link.post(Msg::Net)),
             notes: st.cfg.reads_notifications().then(|| notify::start(link.post(Msg::Notes))),
             light: power::brightness(link.post(Msg::Screens)),
@@ -975,9 +977,21 @@ impl App {
                     self.dirty |= topic::POWER;
                 }
             }
+            Msg::Voice(update) => {
+                if st.cfg.bar.call_controls {
+                    st.discord = update.call;
+                    self.dirty |= topic::PRIVACY;
+                    if update.failed {
+                        self.say("Discord", tr("Could not confirm the change. Check your voice controls in Discord."));
+                    }
+                }
+            }
             Msg::InUse(v) => {
                 st.in_use = v;
                 self.dirty |= topic::PRIVACY;
+                if st.cfg.bar.call_controls {
+                    let _ = self.to.voice.send(os::voice::Cmd::Refresh);
+                }
             }
             Msg::Notes(e) => self.notes(e),
             Msg::Tray(e) => self.tray(e),
@@ -2178,6 +2192,10 @@ impl App {
         }
         if (was.bar.order != now.bar.order || was.bar.disk != now.bar.disk) && now.bar.order.contains(&Island::Disk) {
             self.later(Tick::Stats, 0);
+        }
+        if was.bar.call_controls != now.bar.call_controls {
+            self.st.discord = None;
+            let _ = self.to.voice.send(os::voice::Cmd::Enabled(now.bar.call_controls));
         }
         if was.bar.icons != now.bar.icons || was.bar.magnify != now.bar.magnify || was.bar.icon_size != now.bar.icon_size {
             self.after(Tick::Restyle, 0);
