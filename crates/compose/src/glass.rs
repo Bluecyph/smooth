@@ -479,6 +479,24 @@ pub fn fade(v: &impl Interface, from: Option<f32>, to: f32, time: Duration, dela
     v.StartAnimation(h!("Opacity"), &a)
 }
 
+/// A matched, soft start and finish. Omitting the first keyframe lets the
+/// compositor reverse smoothly from the current opacity on a quick exit.
+pub fn crossfade(old: &SpriteVisual, new: &SpriteVisual, time: Duration) -> Result<()> {
+    if time.is_zero() {
+        fade(old, None, 0.0, time, Duration::ZERO)?;
+        return fade(new, None, 1.0, time, Duration::ZERO);
+    }
+    let c = old.Compositor()?;
+    let curve = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.42, Y: 0.0 }, Vector2 { X: 0.58, Y: 1.0 })?;
+    for (layer, opacity) in [(old, 0.0), (new, 1.0)] {
+        let a = c.CreateScalarKeyFrameAnimation()?;
+        a.InsertKeyFrameWithEasingFunction(1.0, opacity, &curve)?;
+        a.SetDuration(span(time))?;
+        layer.StartAnimation(h!("Opacity"), &a)?;
+    }
+    Ok(())
+}
+
 /// Both sides of a visual's size, each animated on its own: other movements touch only one of them.
 const SIDES: [&HSTRING; 2] = [h!("Scale.X"), h!("Scale.Y")];
 

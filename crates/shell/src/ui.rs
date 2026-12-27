@@ -197,6 +197,8 @@ pub struct Out {
     /// The selection frame; it glides between places.
     pub ring: Option<(Rect, f32)>,
     pub sprites: Vec<Sprite>,
+    /// The centre of the music pill, showing either the song or the transport.
+    pub music: Option<(Rect, bool)>,
     pub wave: Option<(Rect, Color)>,
     pub thumbs: Vec<(isize, Rect)>,
     /// Text too long for its place: it scrolls by.

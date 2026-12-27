@@ -22,8 +22,16 @@ fn desktop(id: &str) -> bool {
 }
 
 impl Song {
+    pub fn is_desktop(t: &Track) -> bool {
+        desktop(&t.app)
+    }
+
+    pub fn available(t: &Track) -> bool {
+        Self::is_desktop(t) && !t.title.trim().is_empty() && !t.artist.trim().is_empty()
+    }
+
     pub fn from_track(t: &Track) -> Option<Self> {
-        (desktop(&t.app) && !t.title.trim().is_empty() && !t.artist.trim().is_empty()).then(|| Self { app: t.app.clone(), title: t.title.clone(), artist: t.artist.clone() })
+        Self::available(t).then(|| Self { app: t.app.clone(), title: t.title.clone(), artist: t.artist.clone() })
     }
 
     /// Check Windows again immediately before the single invoke, even if a

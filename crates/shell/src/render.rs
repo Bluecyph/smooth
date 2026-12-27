@@ -104,6 +104,11 @@ pub fn run(args: &[String]) -> Result<()> {
             eprintln!("unknown view: {name}");
             std::process::exit(2);
         };
+        if matches!(name, "spotify-hover" | "spotify-paused" | "spotify-short") {
+            let ctx = Ctx { compact_gap: false, apps: 0, monitor: 1, w: 1920.0, h: 1080.0 };
+            let width = views::bar::size(&st, &gfx.shared, ctx, Island::Pill).0;
+            st.media_hover = Some(MediaHover { monitor: ctx.monitor, player: 1, width });
+        }
         let out = args.get(1).cloned().unwrap_or("out.png".into());
         // The first pass also measures the scrollable body for full settings previews.
         let mut extra = 0.0;
@@ -151,6 +156,21 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             return Some(if name == "pill-minimal" { vec![What::Island(Island::Pill)] } else { vec![] });
         }
         "home" => What::Home,
+        "spotify-title" | "spotify-hover" | "spotify-paused" | "spotify-short" => {
+            st.code = None;
+            st.events.clear();
+            let track = st.track.as_mut()?;
+            track.app = "Spotify.exe".into();
+            track.playing = name != "spotify-paused";
+            if name == "spotify-short" {
+                track.title = "Go".into();
+                track.artist = "Q".into();
+                track.can_prev = false;
+            }
+            st.players.push(os::media::Player { key: 1, app: track.app.clone(), playing: track.playing, can_play_pause: true, can_prev: track.can_prev, can_next: true });
+            st.like = if name == "spotify-paused" { os::spotify::Status::Saved } else { os::spotify::Status::Ready };
+            What::Island(Island::Pill)
+        }
         "spotify" | "spotify-saved" | "spotify-warning" => {
             st.track.as_mut()?.app = "Spotify.exe".into();
             st.like = match name {
@@ -364,6 +384,86 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             _ => return None,
         },
     }])
+}
+
+#[test]
+fn music_hover_keeps_the_controls_on_the_same_display_and_session() {
+    use os::media::{Button, Cmd};
+    let _guard = crate::GRAPHICS_TEST.lock().unwrap();
+    let opts = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+    let _queue = unsafe { CreateDispatcherQueueController(opts) }.unwrap();
+    let gfx = Gfx::new().unwrap();
+    let show = |st: &State, monitor| {
+        let ctx = Ctx { compact_gap: false, apps: 0, monitor, w: 1920.0, h: 1080.0 };
+        let (w, h) = views::bar::size(st, &gfx.shared, ctx, Island::Pill);
+        let mut out = Out::default();
+        gfx.offscreen(w as u32, h as u32, 1.0, |p| {
+            let mut ui = Ui::new(p, st, ctx);
+            views::draw(&mut ui, &What::Island(Island::Pill));
+            out = ui.out;
+        })
+        .unwrap();
+        assert_eq!(h, views::bar::H);
+        assert!(out.spots.iter().all(|s| s.r.x >= 0.0 && s.r.right() <= w && s.r.y >= 0.0 && s.r.bottom() <= h));
+        assert!(out.spots.windows(2).all(|s| s[0].r.right() <= s[1].r.x));
+        (w, out)
+    };
+    let mut st = demo(true, None, None);
+    pick(&mut st, "spotify-title").unwrap();
+    let (width, rest) = show(&st, 1);
+    assert_eq!(rest.spots.len(), 1);
+    assert!(rest.spots[0].glow.is_none());
+    let pill = What::Island(Island::Pill);
+    let key = views::key(&st, &pill, 1);
+    st.media_hover = Some(MediaHover { monitor: 1, player: 1, width });
+    let (hovered, row) = show(&st, 1);
+    assert_eq!(width, hovered);
+    assert_eq!(views::change(&key, &views::key(&st, &pill, 1)), views::Change::InPlace);
+    assert_eq!(rest.music.unwrap().0, row.music.unwrap().0);
+    assert_eq!(row.wave.unwrap().0, rest.wave.unwrap().0);
+    assert_eq!(show(&st, 2).1.spots.len(), 1);
+    let controls = &row.spots;
+    assert_eq!(controls.len(), 4);
+    assert!(matches!(controls[0].act, Act::Toggle(What::Home)));
+    assert!(matches!(controls[1].act, Act::Media(Cmd::Preview(1, Button::Pause))));
+    assert!(matches!(controls[2].act, Act::Media(Cmd::Preview(1, Button::Next))));
+    assert!(matches!(controls[3].act, Act::Like(_)));
+    let artist = std::mem::take(&mut st.track.as_mut().unwrap().artist);
+    let (_, pending) = show(&st, 1);
+    assert_eq!(pending.spots.len(), 3);
+    assert_eq!(pending.spots[2].r, controls[2].r);
+    st.track.as_mut().unwrap().artist = artist;
+    st.track.as_mut().unwrap().title = "A much longer song title".repeat(3);
+    st.players[0].playing = false;
+    st.track.as_mut().unwrap().playing = false;
+    st.own = vec![OwnEvent { start: st.now + 120, title: "Meeting".into() }];
+    st.like = os::spotify::Status::Saved;
+    let (after, paused) = show(&st, 1);
+    assert_eq!(width, after);
+    assert_eq!(views::change(&key, &views::key(&st, &pill, 1)), views::Change::InPlace);
+    assert!(matches!(paused.spots[1].act, Act::Media(Cmd::Preview(1, Button::Play))));
+    assert_eq!(paused.spots[1].r, controls[1].r);
+    assert_ne!(paused.spots[2].label, controls[2].label);
+    assert!(matches!(paused.spots[3].act, Act::None));
+    assert!(matches!(st.pill_on(2), Pill::Next(..)));
+    st.volume_until = Some(Instant::now() + Duration::from_secs(1));
+    assert_eq!(st.pill_on(1), Pill::Volume);
+    st.volume_until = None;
+    st.own.clear();
+    st.players[0].can_next = false;
+    assert!(!show(&st, 1).1.spots.iter().any(|s| matches!(s.act, Act::Media(Cmd::Preview(_, Button::Next)))));
+    st.players[0].key = 2;
+    assert_eq!(show(&st, 1).1.spots.len(), 1);
+    st.players.push(os::media::Player { key: 1, ..st.players[0].clone() });
+    assert!(st.pill_player().is_none());
+    st.players.remove(0);
+    st.players[0].app = "Another.exe".into();
+    st.track.as_mut().unwrap().app = "Another.exe".into();
+    assert!(matches!(show(&st, 1).1.spots[1].act, Act::Media(Cmd::Preview(1, Button::Previous))));
+    assert!(!show(&st, 1).1.spots.iter().any(|s| matches!(s.act, Act::Like(_))));
+    st.media_hover = None;
+    assert!(show(&st, 1).0 > width);
+    assert_eq!(show(&st, 1).1.spots.len(), 1);
 }
 
 /// Somebody has been copying for a while; the pictures are the ones Windows comes with.
