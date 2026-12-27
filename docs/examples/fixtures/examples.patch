@@ -1,0 +1,187 @@
+--- a/crates/shell/src/render.rs
++++ b/crates/shell/src/render.rs
+@@ -104,6 +104,16 @@
+             eprintln!("unknown view: {name}");
+             std::process::exit(2);
+         };
++        if name == "review-cached" {
++            // The graphic is a synthetic in-memory icon, never a network request.
++            let icon = gfx.offscreen(64, 64, 1., |p| {
++                p.fill(rect(2., 2., 60., 60.), 15., rgb(0x1eaa8a));
++                p.stroke(rect(17., 17., 30., 30.), 15., 3., Color::WHITE);
++                p.line((18., 32.), (46., 32.), 3., Color::WHITE);
++                p.stroke(rect(26., 17., 12., 30.), 6., 2., Color::WHITE);
++            })?;
++            st.icons.borrow_mut().insert("https://example.org/".into(), Some(Bitmap::new(64, 64, icon)));
++        }
+         if matches!(name, "spotify-hover" | "spotify-paused" | "spotify-short") {
+             let ctx = Ctx { compact_gap: false, apps: 0, monitor: 1, w: 1920.0, h: 1080.0 };
+             let width = views::bar::size(&st, &gfx.shared, ctx, Island::Pill).0;
+@@ -114,7 +124,7 @@
+         let mut extra = 0.0;
+         for _ in 0..2 {
+             gfx.shared.cut();
+-            let (w, h, px) = paint(&gfx, &st, &list, scale, has("full").then_some(&mut extra))?;
++            let (w, h, px) = paint(&gfx, &st, &list, scale, has("full").then_some(&mut extra), name)?;
+             let wanted: Vec<String> = st.wanted.borrow_mut().drain().collect();
+             for k in wanted {
+                 let i = crate::icons::load(&k, None).map(|p| Bitmap::new(p.w, p.h, p.bgra));
+@@ -133,6 +143,82 @@
+     let page = |s: &str| Page::ALL.into_iter().find(|p| format!("{p:?}").to_lowercase() == s);
+     let island = |s: &str| Island::ALL.iter().copied().find(|i| format!("{i:?}").to_lowercase() == s);
+     Some(vec![match name {
++        name if name.starts_with("review-") => {
++            use smooth_core::config::{AppsOn, IdleDisplay};
++            st.track = None;
++            st.agents = None;
++            st.code = None;
++            st.events.clear();
++            st.own.clear();
++            st.attention.clear();
++            st.cfg.bar.order = vec![Island::Pill, Island::Apps, Island::Cpu, Island::Status];
++            st.cfg.bar.center_apps = name != "review-whole";
++            st.cfg.bar.idle_display = IdleDisplay::Weather;
++            st.cfg.bar.all_screens = true;
++            st.cfg.bar.apps_on = AppsOn::MainAndOwn;
++            st.cfg.bar.floating_panels = false;
++            st.cfg.general.name = "Nova".into();
++            st.drafts.insert(Field::Name, TextBox::new("Nova"));
++            st.cfg.search.all_apps = false;
++            st.cfg.search.recent = false;
++            st.cfg.bar.start_pins = Some([0, 1, 2, 3, 4, 7].map(|i| st.apps[i].id.clone()).to_vec());
++            st.cfg.home.timer = false;
++            st.cfg.home.stash = false;
++            st.cfg.home.todo = false;
++            st.cfg.home.notifications = false;
++            st.month = true;
++            st.tasks.retain(|t| t.id != "Notes" && t.id != st.apps[7].id && t.id != st.apps[3].id && t.id != "MSEdge");
++            st.taskbar_pins = st.tasks.iter().map(|t| t.id.clone()).collect();
++            st.owner.retain(|_, v| v != "Notes");
++            st.wins.retain(|w| w.aumid != "Notes");
++            for win in &mut st.wins {
++                if win.hwnd == 21 || win.hwnd == 42 {
++                    win.monitor = 2;
++                }
++            }
++            let site = "https://example.org/";
++            match name {
++                "review-start" => What::Start,
++                "review-commands" => What::Menu(Menu::Bar),
++                "review-app" => What::Menu(Menu::StartApp(st.apps[3].id.clone())),
++                "review-site" => {
++                    st.tasks.insert(2, Task { id: site.into(), windows: vec![], pinned: true });
++                    What::Menu(Menu::App(site.into()))
++                }
++                _ => {
++                    match name {
++                        "review-reorder" => st.cfg.bar.order = vec![Island::Cpu, Island::Pill, Island::Apps, Island::Status],
++                        "review-gap" => st.pin_gap = Some((1, 2)),
++                        "review-pinned" => {
++                            st.tasks.insert(2, Task { id: st.apps[3].id.clone(), windows: vec![], pinned: true });
++                        }
++                        "review-url" | "review-cached" => st.tasks.insert(2, Task { id: site.into(), windows: vec![], pinned: true }),
++                        "review-clients" | "review-clients-off" => {
++                            st.cfg.bar.order = vec![Island::Apps, Island::Privacy, Island::Status];
++                            st.cfg.bar.center_apps = false;
++                            st.discord = Some(os::voice::Discord { window: 0, pid: 0, muted: false, deafened: false });
++                            st.in_use.microphone.push("ts3client_win64.exe".into());
++                            st.in_use.camera.push("ms-teams.exe".into());
++                            st.cfg.bar.show_mic_activity = name == "review-clients";
++                            st.cfg.bar.show_camera_activity = name == "review-clients";
++                            for (n, file) in ["ms-teams.exe", "ts3client_win64.exe"].into_iter().enumerate() {
++                                st.wins.push(os::wins::Win { hwnd: 120 + n as isize, pid: 120 + n as u32, exe: file.into(), title: String::new(), aumid: String::new(), minimized: false, monitor: 1 });
++                                st.icons.borrow_mut().insert(file.into(), None);
++                            }
++                        }
++                        "review-workspace" => st.cfg.bar.order = vec![Island::Pill, Island::Apps, Island::Status],
++                        "review-secondary" => st.monitor = 2,
++                        "review-clock" | "review-home" | "review-clock-row" => {
++                            st.cfg.bar.order = vec![Island::Pill, Island::Apps, Island::Status];
++                            st.cfg.bar.idle_display = IdleDisplay::Date;
++                        }
++                        "review-primary" | "review-whole" => {}
++                        _ => return None,
++                    }
++                    return Some(vec![]);
++                }
++            }
++        }
+         "bar" => return Some(vec![]),
+         "ai-rings" => {
+             st.cfg.ai.detail = smooth_core::config::Detail::Rings;
+@@ -685,10 +771,34 @@
+     });
+     out
+ }
+-fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32, extra: Option<&mut f32>) -> Result<(u32, u32, Vec<u8>)> {
++fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32, extra: Option<&mut f32>, name: &str) -> Result<(u32, u32, Vec<u8>)> {
+     let sh = &gfx.shared;
+     let mut ctx = Ctx { compact_gap: false, apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
++    let mut expand = None;
++    if name.starts_with("review-") {
++        use crate::overlay::{Panel, Slot};
++        ctx.w = 1080.;
++        if name == "review-secondary" {
++            ctx.monitor = 2;
++        }
++        if name == "review-workspace" {
++            ctx.w = 1860.;
++            ctx.h = 744.;
++            expand = Some((Island::Pill, views::size(st, sh, ctx, &What::Start)));
++        }
++        if matches!(name, "review-clock" | "review-home") {
++            let clicked = if name == "review-clock" { Island::Status } else { Island::Pill };
++            let places = layout::islands(st, sh, &mut ctx, None);
++            let from = places.iter().find(|v| v.0 == clicked).unwrap().1;
++            let panel = Panel::from_button(What::Home, ctx.monitor, Slot::Bar(clicked), from);
++            let owner = panel.grows_from(st).unwrap();
++            assert_eq!(owner, clicked);
++            expand = Some((owner, views::size(st, sh, ctx, &panel.what)));
++        }
++    }
+     let (w, h) = match list.first() {
++        None if name == "review-workspace" => (ctx.w, ctx.h),
++        None if name.starts_with("review-") => (ctx.w, expand.map_or(40., |(_, s)| s.1) + 62.),
+         None => (1920.0, 130.0),
+         Some(x) => {
+             let s = views::size(st, sh, ctx, x);
+@@ -703,10 +813,27 @@
+         }
+         match list.first() {
+             None => {
+-                let all = layout::islands(st, sh, &mut ctx, None);
++                if name == "review-workspace" {
++                    let settings = What::Settings(Page::General);
++                    let at = layout::settings(ctx, st.cfg.bar.edge, rect(950., 33., 0., 0.), views::size(st, sh, ctx, &settings));
++                    glass(p, st, at, &settings);
++                    view(p, st, ctx, &settings, at);
++                }
++                let all = layout::islands(st, sh, &mut ctx, expand);
++                if name.starts_with("review-") && st.cfg.bar.center_apps && expand.is_none() {
++                    assert!((all.iter().find(|v| v.0 == Island::Apps).unwrap().1.cx() - ctx.w / 2.).abs() < 0.1);
++                }
+                 for (i, r) in all {
+-                    let r = r.offset(0.0, h - ctx.h);
+-                    let what = What::Island(i);
++                    let r = r.offset(0.0, h - ctx.h - if name.starts_with("review-") { 23. } else { 0. });
++                    let what = if expand.is_some_and(|(owner, _)| owner == i) {
++                        if name == "review-workspace" {
++                            What::Start
++                        } else {
++                            What::Home
++                        }
++                    } else {
++                        What::Island(i)
++                    };
+                     glass(p, st, r, &what);
+                     view(p, st, ctx, &what, r);
+                 }
+@@ -918,7 +1045,7 @@
+         }
+     }
+     st.recent = vec![("notepad.exe".into(), r"C:\Windows\notepad.exe".into()), ("win.ini".into(), r"C:\Windows\win.ini".into())];
+-    st.wallpapers = os::wallpaper::choices(12);
++    st.wallpapers = Vec::new();
+     st.towns = vec![];
+     st
+ }
