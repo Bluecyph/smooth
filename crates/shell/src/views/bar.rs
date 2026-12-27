@@ -754,7 +754,8 @@ fn indicator(style: AppIndicator, c: &Palette, slot: Rect, ink: Color, windows: 
     Indicator { backdrop, mark }
 }
 
-pub(super) fn indicator_sample(ui: &Ui, slot: Rect, style: AppIndicator) {
+pub(super) fn indicator_sample(ui: &Ui, slot: Rect) {
+    let style = ui.st.cfg.bar.app_indicator;
     let icon = slot.center(20.0, 20.0).offset(0.0, -1.0);
     let example = smooth_core::color::rgb(0xf4b340);
     let ink = indicator_color(style, ui.st.cfg.bar.glow_color, &ui.c, || Some(example));
@@ -1330,6 +1331,23 @@ mod tests {
                 assert_eq!(focused.0.cx(), slot.cx());
                 assert!(focused.0.bottom() < slot.bottom());
                 assert_eq!(running.backdrop.is_some(), matches!(style, AppIndicator::Glow | AppIndicator::Tile));
+            }
+        }
+    }
+
+    #[test]
+    fn line_never_paints_a_backdrop() {
+        let slot = rect(5.0, 0.0, SLOT, H);
+        for dark in [true, false] {
+            let c = Palette::new(dark, smooth_core::color::rgb(0x5080ff), 0.6);
+            for windows in 0..=2 {
+                for active in [false, true] {
+                    for alert in [false, true] {
+                        let line = indicator(AppIndicator::Line, &c, slot, c.accent, windows, active, alert);
+                        assert!(line.backdrop.is_none());
+                        assert_eq!(line.mark.is_some(), windows > 0);
+                    }
+                }
             }
         }
     }
