@@ -250,6 +250,7 @@ pub struct Page {
     wave: Option<(Rect, Color, Wave)>,
     marquee: Option<(Rect, String, Marquee)>,
     sprites: HashMap<String, Live>,
+    twinkle_period: Duration,
     /// On their way out: from where to take them, and when.
     gone: Vec<(ContainerVisual, Visual, Instant)>,
     turned: bool,
@@ -279,6 +280,7 @@ impl Page {
             wave: None,
             marquee: None,
             sprites: HashMap::new(),
+            twinkle_period: Duration::ZERO,
             gone: vec![],
             turned: false,
             held: None,
@@ -480,7 +482,7 @@ impl Page {
                     let (holder, l) = live.pic.as_ref().unwrap();
                     if fresh || changed || l.stale() {
                         // Twice the pixels where the picture may grow.
-                        let more = if s.magnify { 2.0 } else { 1.0 };
+                        let more = if s.magnify || matches!(s.draw, Drawn::Sparkle(..)) { 2.0 } else { 1.0 };
                         l.paint(s.r.w, s.r.h, k * more, |p| {
                             let a = p.area();
                             draw_sprite(p, &cx.st.pal, &s.draw, a)
@@ -491,8 +493,14 @@ impl Page {
                     }
                     if fresh {
                         // It stands on the edge of the screen; the mark turns around its middle.
-                        let ground = if s.draw == Drawn::Mark { r.h / 2.0 } else { self.ground(cx, r.h) };
+                        let ground = if matches!(s.draw, Drawn::Mark | Drawn::Sparkle(..)) { r.h / 2.0 } else { self.ground(cx, r.h) };
                         l.visual.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: ground, Z: 0.0 })?;
+                    }
+                    if matches!(s.draw, Drawn::Sparkle(..)) {
+                        holder.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: r.h / 2.0, Z: 0.0 })?;
+                        if fresh {
+                            self.twinkle_period = Duration::ZERO;
+                        }
                     }
                     if fresh && s.magnify {
                         holder.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: self.ground(cx, r.h), Z: 0.0 })?;
@@ -543,6 +551,18 @@ impl Page {
         } else {
             0.0
         }
+    }
+    /// Keep the phase on ordinary clock, weather and window updates.
+    pub fn twinkle(&mut self, period: Duration) -> Result<()> {
+        if self.twinkle_period != period {
+            for sprite in self.sprites.values() {
+                if let (Drawn::Sparkle(_, order), Some((holder, image))) = (&sprite.sprite.draw, &sprite.pic) {
+                    smooth_compose::parts::twinkle(holder, &image.visual, *order, period)?;
+                }
+            }
+            self.twinkle_period = period;
+        }
+        Ok(())
     }
     /// Let a picture feel what happened to it.
     pub fn poke(&self, cx: &Cx, key: &str, p: Poke) -> Result<()> {

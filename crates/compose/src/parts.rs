@@ -36,6 +36,40 @@ pub fn glide(v: &impl Interface, x: f32, y: f32, on: Option<Spring>) -> Result<(
     }
 }
 
+/// Time, scale and opacity. The large star stays readable as the two small
+/// ones fade in turn. Hold the full silhouette at the loop boundary.
+pub fn sparkle_frames(order: u8) -> [(f32, f32, f32); 5] {
+    let start = 0.05 + 0.18 * order.min(2) as f32;
+    let (scale, opacity) = if order == 0 { (0.83, 0.77) } else { (0.34, 0.20) };
+    [(0.0, 1.0, 1.0), (start, 1.0, 1.0), (start + 0.16, scale, opacity), (start + 0.33, 1.0, 1.0), (1.0, 1.0, 1.0)]
+}
+
+/// The compositor runs the loop without a timer or a repaint on each frame.
+pub fn twinkle(holder: &ContainerVisual, picture: &SpriteVisual, order: u8, period: Duration) -> Result<()> {
+    if period.is_zero() {
+        holder.StopAnimation(h!("Scale.X"))?;
+        holder.StopAnimation(h!("Scale.Y"))?;
+        picture.StopAnimation(h!("Opacity"))?;
+        holder.SetScale(Vector3 { X: 1.0, Y: 1.0, Z: 1.0 })?;
+        return picture.SetOpacity(1.0);
+    }
+    let c = holder.Compositor()?;
+    let ease = c.CreateCubicBezierEasingFunction(v2(1.0 / 3.0, 0.0), v2(2.0 / 3.0, 1.0))?;
+    let size = c.CreateScalarKeyFrameAnimation()?;
+    let alpha = c.CreateScalarKeyFrameAnimation()?;
+    for (t, scale, opacity) in sparkle_frames(order) {
+        size.InsertKeyFrameWithEasingFunction(t, scale, &ease)?;
+        alpha.InsertKeyFrameWithEasingFunction(t, opacity, &ease)?;
+    }
+    for a in [&size, &alpha] {
+        a.SetDuration(span(period))?;
+        a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+    }
+    holder.StartAnimation(h!("Scale.X"), &size)?;
+    holder.StartAnimation(h!("Scale.Y"), &size)?;
+    picture.StartAnimation(h!("Opacity"), &alpha)
+}
+
 /// A rounded outline or highlight that glides from place to place.
 pub struct Frame {
     pub visual: ShapeVisual,

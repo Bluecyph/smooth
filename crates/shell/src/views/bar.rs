@@ -5,14 +5,13 @@ use smooth_compose::painter::Shared;
 use smooth_compose::Align;
 use smooth_core::agents::Phase;
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Ai, Count, Detail, DiskShows, Island};
+use smooth_core::config::{Ai, Count, Detail, DiskShows, IdleDisplay, Island, MinimalStyle};
 use smooth_core::date::{countdown, minutes, Date};
-use smooth_core::feeds::Sky;
-use smooth_core::i18n::{plural, span, tr, weekday_short};
+use smooth_core::feeds::{Sky, Weather};
+use smooth_core::i18n::{capital, long_date, plural, span, tr, weekday_short};
 use smooth_core::{rect, Rect};
 
 pub const H: f32 = 40.0;
-pub const PILL_H: f32 = 46.0;
 pub const SLOT: f32 = 42.0;
 /// The sprite of the mark, among those of the apps.
 const START: &str = "start:";
@@ -54,17 +53,19 @@ impl<'a, 'p> Flow<'_, 'a, 'p> {
     }
 }
 
-pub fn size(st: &State, sh: &Shared, ctx: Ctx, i: Island) -> (f32, f32) {
-    let h = if i == Island::Pill { pill_height(st) } else { H };
-    let mut f = Flow { ui: None, sh, c: st.pal, x: 0.0, h };
-    island(&mut f, st, ctx, i);
-    (f.x.ceil(), h)
-}
-pub fn pill_height(st: &State) -> f32 {
-    match st.pill() {
-        Pill::Toast => 62.0,
-        _ => PILL_H,
+/// Only a live notification needs extra space above the resting row.
+pub fn height(st: &State, i: Island) -> f32 {
+    if i == Island::Pill && st.pill() == Pill::Toast {
+        62.0
+    } else {
+        H
     }
+}
+
+pub fn size(st: &State, sh: &Shared, ctx: Ctx, i: Island) -> (f32, f32) {
+    let mut f = Flow { ui: None, sh, c: st.pal, x: 0.0, h: height(st, i) };
+    island(&mut f, st, ctx, i);
+    (f.x.ceil(), f.h)
 }
 pub fn draw(ui: &mut Ui, i: Island) {
     let (st, ctx, c, h) = (ui.st, ui.ctx, ui.c, ui.p.area().h);
@@ -89,6 +90,11 @@ pub fn draw(ui: &mut Ui, i: Island) {
 fn detail(st: &State, i: Island) -> String {
     let s = &st.stats;
     match i {
+        Island::Pill if st.pill() == Pill::Idle => match idle_weather(st) {
+            Some(w) => format!("{}, {}, {}", super::widgets::sky_name(w.sky), degrees(st, w.temp), forecast_line(st, w)),
+            None if st.cfg.bar.idle_display != IdleDisplay::Minimal => capital(&long_date(st.today())),
+            None => String::new(),
+        },
         Island::Memory if s.mem_total > 0 => format!("{}, {}", percent(s.mem_used as f32 / s.mem_total as f32), bytes(s.mem_used)),
         Island::Cpu => percent(s.cpu),
         Island::Disk => s.disks.first().map_or(String::new(), |d| match st.cfg.bar.disk {
@@ -283,7 +289,9 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     s.detail = detail;
                 }
             };
-            if let Some(w) = &st.weather {
+            // Keep the forecast accessible when the pill has other content, without
+            // showing a second temperature next to the idle readout.
+            if let Some(w) = st.weather.as_ref().filter(|_| st.cfg.bar.idle_display != IdleDisplay::Weather || st.pill() != Pill::Idle) {
                 chunk(f, tr("Weather"), degrees(st, w.temp), Act::Toggle(What::Weather), &mut |f| {
                     f.text(sky_glyph(w.sky, w.day), 14.0, 400, c.text);
                     f.gap(5.0);
@@ -526,19 +534,85 @@ pub fn doing(p: Phase) -> &'static str {
         Phase::Working | Phase::Idle => tr("At work"),
     }
 }
-pub fn greeting(st: &State) -> String {
-    let hello = match minutes(st.now) / 60 {
-        5..=11 => tr("Good morning"),
-        12..=17 => tr("Good afternoon"),
-        18..=22 => tr("Good evening"),
-        _ => tr("Good night"),
-    };
-    let name = if st.cfg.general.name.is_empty() { st.user.split(' ').next().unwrap_or("") } else { &st.cfg.general.name };
-    if name.is_empty() {
-        hello.into()
-    } else {
-        format!("{hello}, {name}")
+fn idle_weather(st: &State) -> Option<&Weather> {
+    st.weather.as_ref().filter(|_| st.cfg.bar.idle_display == IdleDisplay::Weather)
+}
+
+fn forecast_line(st: &State, weather: &Weather) -> String {
+    match weather.days.iter().find(|(date, ..)| *date == st.today()) {
+        Some((_, low, high, _)) => format!("↑ {}    ↓ {}", degrees(st, *high), degrees(st, *low)),
+        None => format!("{} {}", tr("Feels like"), degrees(st, weather.feels)),
     }
+}
+
+pub fn animated_idle(st: &State) -> bool {
+    st.cfg.bar.idle_display == IdleDisplay::Minimal && st.cfg.bar.minimal_style == MinimalStyle::Animated && st.pill() == Pill::Idle
+}
+
+fn stars(r: Rect, c: &Palette, icon_size: f32) -> [Sprite; 3] {
+    // Scale the entire 27-unit group, including the distances between stars.
+    let k = (icon_size * 0.70).min(18.0) / 27.0;
+    let star = |index, x: f32, y: f32, w: f32, h: f32, col| Sprite {
+        key: format!("sparkle:{index}"),
+        r: r.center(w * k, h * k).offset((x + 0.5) * k, y * k),
+        draw: Drawn::Sparkle(col, index),
+        magnify: false,
+    };
+    [star(0, -4.0, 1.0, 20.0, 24.0, c.accent), star(1, 7.5, -7.0, 11.0, 12.0, c.accent.mix(c.text, 0.55)), star(2, 9.0, 6.0, 8.0, 9.0, c.accent)]
+}
+
+fn minimal(ui: &mut Ui, r: Rect) {
+    match ui.st.cfg.bar.minimal_style {
+        MinimalStyle::Line => ui.p.fill(r.center(22.0, 3.0), 1.5, ui.c.accent),
+        MinimalStyle::Animated => ui.out.sprites.extend(stars(r, &ui.c, ui.st.cfg.bar.icon_size)),
+    }
+}
+
+/// Keep the title and detail on the same baselines as the pill changes content.
+fn two_lines(r: Rect) -> (Rect, Rect) {
+    let mut pair = r.center(r.w, 36.0);
+    (pair.cut_top(19.0), pair)
+}
+
+fn idle(f: &mut Flow, st: &State) {
+    let c = f.c;
+    if st.cfg.bar.idle_display == IdleDisplay::Minimal {
+        f.add(64.0, minimal);
+        return;
+    }
+    // The date and weather occupy the same space so loading the forecast
+    // does not jostle the neighbouring islands.
+    f.add(188.0, |ui, r| {
+        let Some(w) = idle_weather(st) else {
+            let date = capital(&long_date(st.today()));
+            let width = (ui.p.measure(&date, 13.0, 600) + 2.0).min(r.w - 24.0);
+            if width + 26.0 <= r.w - 24.0 {
+                let mut area = r.center(width + 26.0, r.h);
+                ui.p.icon(g::CALENDAR, area.cut_left(18.0), 16.0, c.accent);
+                area.cut_left(8.0);
+                ui.text(&date, area, 13.0, 600, c.text);
+            } else {
+                ui.center(&date, r.inset(10.0, 0.0), 12.5, 600, c.text);
+            }
+            return;
+        };
+        let mut area = r.inset(10.0, 0.0);
+        let button = area.cut_left(68.0);
+        let temp = degrees(st, w.temp);
+        let spot = ui.spot(button.center(button.w, 34.0), tr("Weather"), 16.0, Act::Toggle(What::Weather));
+        spot.alt = Act::Open(What::Menu(Menu::Bar));
+        spot.detail = format!("{} · {}", temp, super::widgets::sky_name(w.sky));
+        spot.tip = Some(tr("Weather").into());
+        let mut contents = button;
+        ui.center(sky_glyph(w.sky, w.day), contents.cut_left(27.0), 19.0, 400, c.text);
+        ui.center(&temp, contents, if temp.chars().count() > 3 { 14.0 } else { 17.0 }, 600, c.text);
+        area.cut_left(4.0);
+        ui.p.fill(area.cut_left(1.0).inset(0.0, 10.0), 0.5, c.line);
+        area.cut_left(10.0);
+        let (sky, forecast) = two_lines(area);
+        ui.text(super::widgets::sky_name(w.sky), sky, 13.0, 600, c.text);
+        ui.text(&forecast_line(st, w), forecast, 12.0, 400, c.dim);
+    });
 }
 /// The colour of the album cover, if that is wanted and there is one.
 pub fn music_color(st: &State) -> Color {
@@ -549,19 +623,13 @@ pub fn music_color(st: &State) -> Color {
 pub fn shot_place(st: &State) -> Option<Rect> {
     let p = st.stash.get(st.shot?.id)?.picture?;
     let w = (SHOT_H * p.w as f32 / p.h.max(1) as f32).clamp(SHOT_H, 64.0).round();
-    Some(rect(SHOT_GAP, (PILL_H - SHOT_H) / 2.0, w, SHOT_H))
+    Some(rect(SHOT_GAP, (H - SHOT_H) / 2.0, w, SHOT_H))
 }
 
 fn pill(f: &mut Flow, st: &State) {
     let c = f.c;
     match st.pill() {
-        Pill::Idle => {
-            f.gap(18.0);
-            f.add(8.0, |ui, r| ui.p.circle(r.cx(), r.cy(), 3.5, c.accent));
-            f.gap(9.0);
-            f.text(&greeting(st), 13.5, 600, c.text);
-            f.gap(20.0);
-        }
+        Pill::Idle => idle(f, st),
         Pill::Agents => {
             let list = st.busy_agents();
             let Some(a) = list.first() else { return };
@@ -583,8 +651,9 @@ fn pill(f: &mut Flow, st: &State) {
                 if n > 1 {
                     return ui.text(&title, r, 13.0, 600, if waits { c.warn } else { c.text });
                 }
-                ui.text(&title, rect(r.x, 6.0, r.w, 18.0), 13.0, 600, c.text);
-                ui.text(doing(a.phase), rect(r.x, 23.0, r.w, 16.0), 11.5, 400, if waits { c.warn } else { c.dim });
+                let (name, status) = two_lines(r);
+                ui.text(&title, name, 13.0, 600, c.text);
+                ui.text(doing(a.phase), status, 11.5, 400, if waits { c.warn } else { c.dim });
             });
             f.gap(18.0);
         }
@@ -603,15 +672,16 @@ fn pill(f: &mut Flow, st: &State) {
             let shown = w.clamp(60.0, 210.0);
             f.add(shown, |ui, r| {
                 let full = ui.p.measure(&t.title, 13.0, 600);
-                let (title, artist) = if t.artist.is_empty() { (r, None) } else { (rect(r.x, 6.0, r.w, 18.0), Some(rect(r.x, 23.0, r.w, 16.0))) };
+                let (title, artist) = two_lines(r);
+                let title = if t.artist.is_empty() { r } else { title };
                 let style = Ui::style(13.0, 600, c.text, Align::Left);
                 if full > r.w && st.cfg.look.marquee && st.look.animations {
                     ui.out.marquee = Some((title, t.title.clone(), style));
                 } else {
                     ui.p.text(&t.title, title, style);
                 }
-                if let Some(a) = artist {
-                    ui.text(&t.artist, a, 11.5, 400, c.dim);
+                if !t.artist.is_empty() {
+                    ui.text(&t.artist, artist, 11.5, 400, c.dim);
                 }
             });
             f.gap(14.0);
@@ -659,11 +729,14 @@ fn pill(f: &mut Flow, st: &State) {
                 None => ui.p.icon(g::BELL, r, 20.0, c.dim),
             });
             f.gap(13.0);
-            let body = n.body.replace('\n', " · ");
-            let w = f.sh.measure(&n.title, 13.5, 600, None).0.max(f.sh.measure(&body, 12.5, 400, None).0).clamp(150.0, 330.0).ceil() + 2.0;
+            let title = if n.title.is_empty() { &n.app } else { &n.title };
+            let body = n.body.lines().collect::<Vec<_>>().join(" · ");
+            let detail = if body.is_empty() && title != &n.app { &n.app } else { &body };
+            let w = f.sh.measure(title, 13.5, 600, None).0.max(f.sh.measure(detail, 12.5, 400, None).0).clamp(150.0, 330.0).ceil() + 2.0;
             f.add(w, |ui, r| {
-                ui.text(if n.title.is_empty() { &n.app } else { &n.title }, rect(r.x, 11.0, r.w, 20.0), 13.5, 600, c.text);
-                ui.text(if body.is_empty() { &n.app } else { &body }, rect(r.x, 31.0, r.w, 18.0), 12.5, 400, c.dim);
+                let mut pair = r.center(r.w, 40.0);
+                ui.text(title, if detail.is_empty() { r } else { pair.cut_top(20.0) }, 13.5, 600, c.text);
+                ui.text(detail, pair, 12.5, 400, c.dim);
             });
             f.gap(8.0);
             f.add(30.0, |ui, r| {
@@ -689,8 +762,9 @@ fn pill(f: &mut Flow, st: &State) {
             let (title, sub) = (tr("Screenshot"), tr("Drag it anywhere"));
             let w = f.sh.measure(title, 13.0, 600, None).0.max(f.sh.measure(sub, 11.5, 400, None).0).ceil() + 2.0;
             f.add(w, |ui, r| {
-                ui.text(title, rect(r.x, 6.0, r.w, 18.0), 13.0, 600, c.text);
-                ui.text(sub, rect(r.x, 23.0, r.w, 16.0), 11.5, 400, c.dim);
+                let (first, second) = two_lines(r);
+                ui.text(title, first, 13.0, 600, c.text);
+                ui.text(sub, second, 11.5, 400, c.dim);
             });
             f.gap(20.0);
         }
@@ -771,6 +845,155 @@ pub fn code(ui: &mut Ui) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use smooth_core::config::Units;
+
+    #[test]
+    fn only_a_live_notification_is_taller_than_the_row() {
+        use std::time::{Duration, Instant};
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        let sh = smooth_compose::Gfx::fonts().unwrap();
+        let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
+        let check = |st: &State, expected| {
+            assert_eq!(st.pill(), expected);
+            for &i in Island::ALL {
+                let h = if i == Island::Pill && expected == Pill::Toast { 62.0 } else { H };
+                assert_eq!(size(st, &sh, ctx, i).1, h, "{i:?}");
+            }
+        };
+        let until = Instant::now() + Duration::from_secs(60);
+        check(&st, Pill::Idle);
+        st.timer = Some(Timer { total: 60, ends: until, paused: None, focus: true });
+        check(&st, Pill::Timer);
+        let note = smooth_platform::notify::Note { id: 1, app: "Mail".into(), aumid: String::new(), title: "Sender".into(), body: "A long message\r\n".repeat(10), at: 0, face: None, link: None };
+        st.toast = Some(Toast { note, until, to: To::Sender });
+        check(&st, Pill::Toast);
+        st.volume_until = Some(until);
+        check(&st, Pill::Volume);
+        st.volume_until = None;
+        st.timer = None;
+        st.toast.as_mut().unwrap().until = Instant::now();
+        check(&st, Pill::Idle);
+    }
+
+    #[test]
+    fn pill_text_has_equal_vertical_margins_and_separate_lines() {
+        let area = rect(12.0, 8.0, 168.0, H);
+        let (first, second) = two_lines(area);
+        assert!(first.y > area.y && first.bottom() <= second.y && second.bottom() < area.bottom());
+        assert_eq!(first.y - area.y, area.bottom() - second.bottom());
+    }
+
+    #[test]
+    fn minimal_styles_keep_the_home_button_and_yield_to_activity() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        let sh = smooth_compose::Gfx::fonts().unwrap();
+        let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
+        st.cfg.bar.idle_display = IdleDisplay::Minimal;
+        for &style in MinimalStyle::ALL {
+            st.cfg.bar.minimal_style = style;
+            assert_eq!(size(&st, &sh, ctx, Island::Pill), (64.0, H));
+            assert!(matches!(whole(&st, Island::Pill), Some((_, Act::Toggle(What::Home)))));
+            assert_eq!(animated_idle(&st), style == MinimalStyle::Animated);
+        }
+        st.cfg.bar.minimal_style = MinimalStyle::Animated;
+        st.volume_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
+        assert!(!animated_idle(&st));
+        st.volume_until = None;
+        assert!(animated_idle(&st));
+        for mode in [IdleDisplay::Weather, IdleDisplay::Date] {
+            st.cfg.bar.idle_display = mode;
+            assert!(!animated_idle(&st));
+        }
+    }
+
+    #[test]
+    fn the_whole_idle_symbol_stays_smaller_than_an_app_icon() {
+        use smooth_core::config::Bar;
+        let c = Palette::new(true, smooth_core::color::rgb(0x5080ff), 0.6);
+        let r = rect(0.0, 0.0, 64.0, H);
+        for size in [Bar::ICON_SIZE_MIN, 20.0, 26.0, Bar::ICON_SIZE_MAX] {
+            let limit = (size * 0.70).min(18.0) + 0.01;
+            for s in stars(r, &c, size) {
+                assert!(s.r.x >= r.cx() - limit / 2.0 && s.r.right() <= r.cx() + limit / 2.0);
+                assert!(s.r.y >= r.cy() - limit / 2.0 && s.r.bottom() <= r.cy() + limit / 2.0);
+                assert!(!s.magnify);
+            }
+        }
+    }
+
+    #[test]
+    fn sparkles_fit_compact_layouts_and_loop_without_a_jump() {
+        const COMPACT: f32 = 44.0;
+        let c = Palette::new(true, smooth_core::color::rgb(0x5080ff), 0.6);
+        let mut previous = 0.0;
+        for s in stars(rect(0.0, 0.0, COMPACT, H), &c, 26.0) {
+            assert!(s.r.x > 0.0 && s.r.y > 0.0 && s.r.right() < COMPACT && s.r.bottom() < H);
+            let Drawn::Sparkle(_, order) = s.draw else { panic!() };
+            let frames = smooth_compose::parts::sparkle_frames(order);
+            assert_eq!(frames[0], (0.0, 1.0, 1.0));
+            assert_eq!(frames[4], (1.0, 1.0, 1.0));
+            assert!(frames.windows(2).all(|pair| pair[0].0 < pair[1].0));
+            assert!(frames[2].0 > previous && frames[2].1 < 1.0 && frames[2].2 > 0.0);
+            previous = frames[2].0;
+        }
+    }
+
+    #[test]
+    fn idle_forecast_respects_units_and_uses_todays_range_only() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.now = Date::new(2026, 12, 26).at(12 * 60);
+        let day = st.today();
+        assert_eq!(st.pill(), Pill::Idle);
+        assert!(idle_weather(&st).is_none());
+        assert_eq!(detail(&st, Island::Pill), capital(&long_date(day)));
+        st.weather = Some(Weather {
+            temp: 10.0,
+            feels: 5.0,
+            sky: Sky::Cloudy,
+            day: true,
+            wind: 4.0,
+            humidity: 60.0,
+            hours: vec![],
+            days: vec![(day.add(-1), 2.0, 5.0, Sky::Clear), (day, -5.0, 15.0, Sky::Cloudy)],
+        });
+        assert_eq!(forecast_line(&st, idle_weather(&st).unwrap()), "↑ 15°    ↓ -5°");
+        st.cfg.weather.units = Units::Fahrenheit;
+        assert_eq!(forecast_line(&st, idle_weather(&st).unwrap()), "↑ 59°    ↓ 23°");
+        st.now = day.add(1).at(1);
+        assert_eq!(forecast_line(&st, idle_weather(&st).unwrap()), format!("{} 41°", tr("Feels like")));
+        st.cfg.bar.idle_display = IdleDisplay::Date;
+        assert!(idle_weather(&st).is_none());
+        assert_eq!(detail(&st, Island::Pill), capital(&long_date(st.today())));
+        st.cfg.bar.idle_display = IdleDisplay::Minimal;
+        assert!(detail(&st, Island::Pill).is_empty());
+    }
+
+    #[test]
+    fn idle_weather_updates_in_place_and_yields_to_volume() {
+        use crate::views::{topic, topics};
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        let sh = smooth_compose::Gfx::fonts().unwrap();
+        let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
+        let fallback = size(&st, &sh, ctx, Island::Pill);
+        st.weather = Some(Weather { temp: -12.0, feels: -14.0, sky: Sky::Snow, day: false, wind: 4.0, humidity: 60.0, hours: vec![], days: vec![] });
+        assert_eq!(size(&st, &sh, ctx, Island::Pill), fallback);
+        for view in [What::Island(Island::Pill), What::Home] {
+            assert_ne!(topics(&view) & topic::WEATHER, 0);
+        }
+        let idle_status = size(&st, &sh, ctx, Island::Status);
+        st.volume_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+        assert_eq!(st.pill(), Pill::Volume);
+        assert!(size(&st, &sh, ctx, Island::Status).0 > idle_status.0);
+        st.volume_until = None;
+        assert_eq!(st.pill(), Pill::Idle);
+        assert_eq!(size(&st, &sh, ctx, Island::Status), idle_status);
+    }
+
     #[test]
     fn show_desktop_is_a_button_without_a_panel() {
         use super::*;

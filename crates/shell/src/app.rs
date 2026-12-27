@@ -526,6 +526,7 @@ impl App {
             self.cancel(Tick::Pill);
             self.at(Tick::Pill, t);
         }
+        self.sync_idle_twinkle();
         let dance = self.visible && !self.game && playing && !self.motion.reduced && self.screens.iter().any(|s| s.has_wave());
         let player = self.st.track.as_ref().filter(|_| dance).map(|t| t.app.clone());
         if player != self.listening {
@@ -714,6 +715,19 @@ impl App {
                 }
             }
             Tick::TrayMenu => self.tray_foreground(true),
+        }
+    }
+
+    /// Mouse motion need not invalidate the bar. Reconcile the animation both on
+    /// pointer events and after the page or its visibility changes.
+    pub fn sync_idle_twinkle(&mut self) {
+        let allowed = self.visible && !self.game && matches!(self.grab, crate::input::Grab::None);
+        let period = if allowed && crate::views::bar::animated_idle(&self.st) { self.motion.twinkle() } else { Duration::ZERO };
+        for s in &mut self.screens {
+            if let Some((_, pill)) = s.bar.iter_mut().find(|(i, _)| *i == Island::Pill) {
+                let over = s.side.shows(Island::Pill) && over_idle_icon(s.input, &pill.what, pill.rect, self.hover, self.pointer);
+                let _ = pill.page.twinkle(if over { period } else { Duration::ZERO });
+            }
         }
     }
 
@@ -2261,9 +2275,28 @@ fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::BAND
     (listening && playing).then_some(incoming)
 }
 
+/// The extended screen-edge target is useful for clicking, but a hover
+/// effect should only run inside the visible pill on the pointed display.
+fn over_idle_icon(input: isize, what: &What, r: Rect, hover: Option<(isize, Slot, Option<Place>)>, pointer: Option<(isize, f32, f32)>) -> bool {
+    matches!(what, What::Island(Island::Pill)) && matches!(hover, Some((win, Slot::Bar(Island::Pill), _)) if win == input) && pointer.is_some_and(|(win, x, y)| win == input && r.contains(x, y))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_animation_requires_the_visible_pill_on_the_pointed_screen() {
+        let pill = What::Island(Island::Pill);
+        let bounds = smooth_core::rect(100.0, 1032.0, 64.0, 40.0);
+        let hover = Some((7, Slot::Bar(Island::Pill), None));
+        let inside = Some((7, 132.0, 1052.0));
+        assert!(over_idle_icon(7, &pill, bounds, hover, inside));
+        assert!(!over_idle_icon(7, &pill, bounds, hover, Some((7, 132.0, 1079.0))));
+        assert!(!over_idle_icon(8, &pill, bounds, hover, inside));
+        assert!(!over_idle_icon(7, &pill, bounds, None, inside));
+        assert!(!over_idle_icon(7, &What::Home, bounds, hover, inside));
+    }
 
     #[test]
     fn step_aside_survives_native_start_menu_until_focus_leaves() {

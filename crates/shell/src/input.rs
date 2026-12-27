@@ -227,13 +227,19 @@ impl App {
         let hit = at.and_then(|(x, y)| self.screens[n].hit(&self.st, x, y)).filter(|(s, _)| self.shown.menu.is_none() || *s == Slot::Menu).map(|(s, p)| (win, s, p));
         self.pointer = at.map(|(x, y)| (win, x, y));
         let over_apps = matches!(hit, Some((_, Slot::Bar(Island::Apps), _)));
-        if hit == self.hover {
+        let was = std::mem::replace(&mut self.hover, hit);
+        // The edge strip and the visible pill share a hit target. A move
+        // between them must start or stop the effect even on the same spot.
+        let pill = |h| matches!(h, Some((_, Slot::Bar(Island::Pill), _)));
+        if pill(was) || pill(hit) {
+            self.sync_idle_twinkle();
+        }
+        if hit == was {
             if let (true, Some((x, _))) = (over_apps, at) {
                 self.screens[n].lens_to(x);
             }
             return;
         }
-        let was = std::mem::replace(&mut self.hover, hit);
         // Another surface than before: that one loses its highlight.
         if let Some((w, slot, _)) = was.filter(|w| hit.is_none_or(|h| (h.0, h.1) != (w.0, w.1))) {
             if let Some(k) = self.index(w) {
@@ -396,6 +402,9 @@ impl App {
                 Grab::Press { win: h, slot, place, label: spot.label.clone(), button, x, y, drag: spot.drag.clone(), take: spot.take }
             }
         };
+        if slot == Slot::Bar(Island::Pill) {
+            self.sync_idle_twinkle();
+        }
     }
     /// What was pressed gives way and lights up at that point; `None` when it is let go.
     fn feel(&mut self, n: usize, slot: Slot, place: Place, at: Option<(f32, f32)>) {

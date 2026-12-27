@@ -277,6 +277,23 @@ impl<'a> Painter<'a> {
             Some(g)
         }
     }
+    /// Four tapered points, with a small round cap at each tip.
+    pub fn sparkle(&self, a: Rect, col: Color) {
+        let at = |x: f32, y: f32| v2(a.cx() + x * a.w * 0.5, a.cy() + y * a.h * 0.5);
+        let g = self.path(|s| unsafe {
+            s.BeginFigure(at(-0.065, -0.92), D2D1_FIGURE_BEGIN_FILLED);
+            for (x, y) in [(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)] {
+                let turn = |a: f32, b: f32| at(x * a - y * b, y * a + x * b);
+                s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: turn(1.02, -0.04), point2: turn(1.02, 0.04), point3: turn(0.92, 0.065) });
+                s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: turn(0.32, 0.23), point2: turn(0.23, 0.32), point3: turn(0.065, 0.92) });
+            }
+            s.EndFigure(D2D1_FIGURE_END_CLOSED);
+        });
+        if let (Some(g), Some(b)) = (g, self.brush(col)) {
+            unsafe { self.dc.FillGeometry(&g, &b, None) }
+        }
+    }
+
     /// An arc from twelve o'clock, clockwise; `from` and `to` in 0..=1.
     #[allow(clippy::too_many_arguments)]
     pub fn arc(&self, x: f32, y: f32, radius: f32, width: f32, from: f32, to: f32, col: Color) {

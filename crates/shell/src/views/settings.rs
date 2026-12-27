@@ -259,6 +259,17 @@ fn rows(l: &mut List, p: Page) {
                 Hide::Covered => l.note(tr("The bar leaves while a window reaches it. The pill still comes out for notifications, codes and the volume.")),
                 Hide::Always => l.note(tr("The pill still comes out for notifications, codes and the volume.")),
             }
+            l.section(tr("Pill"));
+            l.pick(tr("When idle"), "", picks!(cfg.bar.idle_display, bar.idle_display; tr("Weather") => IdleDisplay::Weather, tr("Date") => IdleDisplay::Date, tr("Minimal") => IdleDisplay::Minimal));
+            if cfg.bar.idle_display == IdleDisplay::Weather && cfg.weather.town.is_none() {
+                l.button(tr("Choose a location"), tr("The date appears until weather is available."), tr("Weather and accounts"), Act::Open(What::Settings(Page::Feeds)));
+            }
+            if cfg.bar.idle_display == IdleDisplay::Minimal {
+                l.pick(tr("Minimal style"), "", picks!(cfg.bar.minimal_style, bar.minimal_style; tr("Line") => MinimalStyle::Line, tr("Animate on hover") => MinimalStyle::Animated));
+                if cfg.bar.minimal_style == MinimalStyle::Animated && !st.look.animations {
+                    l.note(tr("The icon stays still while Windows animation effects are off."));
+                }
+            }
             l.section(tr("Islands"));
             l.note(tr("Drag islands along the bar to arrange them."));
             l.button(tr("Tray icons"), "", tr("Choose"), Act::Open(What::Quick(Quick::Tray)));
