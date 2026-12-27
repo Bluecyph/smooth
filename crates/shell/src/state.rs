@@ -367,6 +367,8 @@ pub struct State {
     pub tasks: Vec<Task>,
     pub order: Vec<String>,
     pub taskbar_pins: Vec<String>,
+    /// Explorer's last reported multi-monitor app-button preference.
+    pub windows_button_mode: Option<u32>,
     /// The same pins as Windows keeps them.
     pub shortcuts: Vec<smooth_core::tasks::Shortcut>,
     pub icons: RefCell<HashMap<String, Option<Rc<Bitmap>>>>,
@@ -460,6 +462,7 @@ impl State {
             tasks: vec![],
             order: vec![],
             taskbar_pins: vec![],
+            windows_button_mode: None,
             shortcuts: vec![],
             icons: Default::default(),
             wanted: Default::default(),
@@ -576,23 +579,53 @@ impl State {
     pub fn pins(&self) -> &[String] {
         self.cfg.bar.pins.as_deref().unwrap_or(&self.taskbar_pins)
     }
+    /// One bar must still offer every window. If Explorer has no saved choice,
+    /// keep the pins and all windows on the main display, and local windows elsewhere.
+    pub fn apps_on(&self) -> AppsOn {
+        let b = &self.cfg.bar;
+        if !b.all_screens {
+            return AppsOn::Everywhere;
+        }
+        match b.apps_on {
+            AppsOn::Windows => match self.windows_button_mode {
+                Some(0) => AppsOn::Everywhere,
+                Some(2) => AppsOn::Own,
+                _ => AppsOn::MainAndOwn,
+            },
+            mode => mode,
+        }
+    }
     /// Whether the bar of a screen leaves out what is on the others.
     fn own_only(&self, monitor: isize) -> bool {
-        let b = &self.cfg.bar;
-        b.all_screens && (b.apps_on == AppsOn::Own || b.apps_on == AppsOn::MainAndOwn && monitor != self.main)
+        match self.apps_on() {
+            AppsOn::Own => true,
+            AppsOn::MainAndOwn => monitor != self.main,
+            _ => false,
+        }
     }
     /// The app buttons of one screen.
     pub fn tasks_on(&self, monitor: isize) -> Vec<Task> {
         if !self.own_only(monitor) {
             return self.tasks.clone();
         }
-        smooth_core::tasks::only(&self.tasks, monitor == self.main, |h| self.wins.iter().any(|w| w.hwnd == h && w.monitor == monitor))
+        smooth_core::tasks::only(&self.tasks, self.shows_pins(monitor), |h| self.wins.iter().any(|w| w.hwnd == h && w.monitor == monitor))
     }
-    /// The windows an app button of that screen stands for, front to back. If they are all elsewhere, those.
+    pub fn shows_pins(&self, monitor: isize) -> bool {
+        monitor == self.main || !self.own_only(monitor)
+    }
+    /// Keep Win+number positions stable on the main bar, but use an existing
+    /// window on the screen under the pointer when its bar shows local apps.
+    pub fn numbered_app(&self, n: usize, monitor: isize) -> Option<(String, isize)> {
+        let id = self.tasks_on(self.main).into_iter().nth(n)?.id;
+        let local = monitor != self.main && self.own_only(monitor) && !self.windows_on(&id, monitor).is_empty();
+        Some((id, if local { monitor } else { self.main }))
+    }
+    /// A pin on the main display can activate a window elsewhere. An external
+    /// bar must never close another screen's windows if its own have just moved.
     pub fn windows_on(&self, id: &str, monitor: isize) -> Vec<&os::wins::Win> {
         let all: Vec<_> = self.wins.iter().filter(|w| self.owner.get(&w.hwnd).is_some_and(|o| o == id)).collect();
         let own: Vec<_> = all.iter().copied().filter(|w| w.monitor == monitor).collect();
-        if own.is_empty() || !self.own_only(monitor) {
+        if !self.own_only(monitor) || (own.is_empty() && monitor == self.main) {
             all
         } else {
             own
@@ -683,16 +716,44 @@ mod tests {
         st.tasks = vec![task("pin", &[], true), task("a", &[10, 11], false), task("b", &[12], false)];
         let shown = |st: &State, m| st.tasks_on(m).iter().map(|t| format!("{}{}", t.id, t.windows.len())).collect::<Vec<_>>().join(" ");
         let windows = |st: &State, id, m| st.windows_on(id, m).iter().map(|w| w.hwnd).collect::<Vec<_>>();
+        assert_eq!(st.cfg.bar.apps_on, AppsOn::Windows);
+        for preference in [None, Some(1), Some(99)] {
+            st.windows_button_mode = preference;
+            assert_eq!((shown(&st, 1), shown(&st, 2)), ("pin0 a2 b1".into(), "a1".into()));
+        }
+        assert_eq!((windows(&st, "a", 1), windows(&st, "a", 2)), (vec![10, 11], vec![11]));
+        assert!(windows(&st, "b", 2).is_empty(), "a stale secondary preview must never close a main window");
+        assert_eq!(st.numbered_app(1, 2), Some(("a".into(), 2)));
+        assert_eq!(st.numbered_app(2, 2), Some(("b".into(), 1)));
+        st.windows_button_mode = Some(2);
+        assert_eq!((shown(&st, 1), shown(&st, 2)), ("pin0 a1 b1".into(), "a1".into()));
+        st.windows_button_mode = Some(0);
         assert_eq!((shown(&st, 1), shown(&st, 2)), ("pin0 a2 b1".into(), "pin0 a2 b1".into()));
         st.cfg.bar.apps_on = AppsOn::MainAndOwn;
         assert_eq!((shown(&st, 1), shown(&st, 2)), ("pin0 a2 b1".into(), "a1".into()));
-        assert_eq!((windows(&st, "a", 1), windows(&st, "a", 2)), (vec![10, 11], vec![11]));
-        assert_eq!(windows(&st, "b", 2), [12], "better the one elsewhere than a second one");
         st.cfg.bar.apps_on = AppsOn::Own;
         assert_eq!((shown(&st, 1), shown(&st, 2)), ("pin0 a1 b1".into(), "a1".into()));
         // With a single bar nothing may go missing.
         st.cfg.bar.all_screens = false;
         assert_eq!(shown(&st, 1), "pin0 a2 b1");
+    }
+    #[test]
+    fn pins_follow_the_main_display_and_open_windows_follow_their_monitor() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        st.main = 1;
+        st.tasks = vec![Task { id: "editor".into(), windows: vec![10], pinned: true }, Task { id: "idle".into(), windows: vec![], pinned: true }];
+        st.wins.push(os::wins::Win { hwnd: 10, title: "x".into(), aumid: "editor".into(), exe: String::new(), pid: 1, minimized: true, monitor: 2 });
+        st.owner.insert(10, "editor".into());
+        assert_eq!(st.tasks_on(1).len(), 2);
+        assert_eq!(st.tasks_on(2), st.tasks[..1]);
+        assert!(st.tasks_on(3).is_empty());
+        st.wins[0].monitor = 3;
+        assert!(st.tasks_on(2).is_empty());
+        assert!(st.windows_on("editor", 2).is_empty());
+        assert_eq!(st.tasks_on(3), st.tasks[..1]);
+        st.main = 2;
+        assert_eq!(st.tasks_on(2).len(), 2);
+        assert!(st.tasks_on(1).is_empty());
     }
     #[test]
     fn a_holiday_lasts_all_day() {

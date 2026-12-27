@@ -244,9 +244,19 @@ fn rows(l: &mut List, p: Page) {
             if cfg.bar.all_screens {
                 l.pick(
                     tr("Open apps"),
-                    tr("On the bar of each screen"),
-                    picks!(cfg.bar.apps_on, bar.apps_on; tr("All") => AppsOn::Everywhere, tr("All on main") => AppsOn::MainAndOwn, tr("Only its own") => AppsOn::Own),
+                    "",
+                    picks!(cfg.bar.apps_on, bar.apps_on; "Windows" => AppsOn::Windows, tr("All") => AppsOn::Everywhere, tr("Main + local") => AppsOn::MainAndOwn, tr("Local only") => AppsOn::Own),
                 );
+                let mode = match st.apps_on() {
+                    AppsOn::Everywhere => tr("All screens show pinned apps and all open windows."),
+                    AppsOn::Own => tr("Each screen shows its own windows. Pins stay on the main screen."),
+                    _ => tr("The main screen shows pins and all windows. Other screens show only their own windows."),
+                };
+                if cfg.bar.apps_on == AppsOn::Windows {
+                    l.note(&format!("{} {mode}", tr("Follows the Windows taskbar setting.")));
+                } else {
+                    l.note(mode);
+                }
             }
             l.toggle(tr("Floating panels"), tr("Open panels without moving the icons on the bar"), cfg.bar.floating_panels, |c| c.bar.floating_panels ^= true);
             l.pick(

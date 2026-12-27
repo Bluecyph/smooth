@@ -264,23 +264,28 @@ impl App {
                 }
             }
         }
-        self.previews(hit, spot.map(|s| (s.act, s.tip)));
+        self.previews(self.screens[n].m.id, hit, spot.map(|s| (s.act, s.tip)));
     }
 
     /// Tooltips, and pictures of an app's windows when pointing at it.
-    fn previews(&mut self, hit: Option<(isize, Slot, Option<Place>)>, spot: Option<(Act, Option<String>)>) {
+    fn previews(&mut self, monitor: isize, hit: Option<(isize, Slot, Option<Place>)>, spot: Option<(Act, Option<String>)>) {
         self.hide_tip();
         // Whoever has just called the bar is still looking for something, not pointing at it.
         let calling = self.revealed.is_some() && self.screens.iter().any(|s| self.at_edge(s));
         let rest = if calling { 1000 } else { 450 };
         let windows = match &spot {
-            Some((Act::App(id), _)) if matches!(hit, Some((_, Slot::Bar(_), _))) => self.st.tasks.iter().find(|t| t.id == *id).filter(|t| !t.windows.is_empty()).map(|t| t.id.clone()),
+            Some((Act::App(id), _)) if matches!(hit, Some((_, Slot::Bar(_), _))) && !self.st.windows_on(id, monitor).is_empty() => Some(id.clone()),
             _ => None,
         };
         if self.soft {
-            let over_it = matches!(hit, Some((_, s, _)) if s == Slot::Pop || matches!(s, Slot::Bar(i) if self.panel().and_then(crate::overlay::panel_owner) == Some(i)));
+            let here = self.shown.panel.as_ref().filter(|p| p.monitor == monitor);
+            let over_it = match hit {
+                Some((_, Slot::Pop, _)) => here.is_some(),
+                Some((_, Slot::Bar(i), _)) => here.is_some_and(|p| crate::overlay::panel_owner(&p.what) == Some(i)),
+                _ => false,
+            };
             match (&windows, self.panel()) {
-                (Some(a), Some(What::Windows(b))) if a == b => self.cancel(Tick::Unhover),
+                (Some(a), Some(What::Windows(b))) if a == b && here.is_some() => self.cancel(Tick::Unhover),
                 // From one app to the next without waiting.
                 (Some(_), Some(What::Windows(_))) => {
                     self.cancel(Tick::Unhover);
@@ -315,7 +320,7 @@ impl App {
         let Some((s, r)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
         let mon = self.screens[n].m.id;
         if let (Act::App(id), Slot::Bar(_)) = (&s.act, slot) {
-            if self.st.tasks.iter().any(|t| t.id == *id && !t.windows.is_empty()) {
+            if !self.st.windows_on(id, mon).is_empty() {
                 if self.soft || self.shown.panel.is_none() {
                     self.open_soft(What::Windows(id.clone()), mon, r);
                 }
@@ -1058,9 +1063,8 @@ impl App {
                 self.focus_tray = true;
             }
             Key::App(n, new) => {
-                // Counted along the bar of the main screen, whatever the others show.
-                let at = At { monitor: self.st.main, ..self.keyboard() };
-                if let Some(id) = self.st.tasks_on(at.monitor).get(n).map(|t| t.id.clone()) {
+                if let Some((id, monitor)) = self.st.numbered_app(n, self.here()) {
+                    let at = At { monitor, ..self.keyboard() };
                     self.act(if new { Act::NewWindow(id) } else { Act::App(id) }, at);
                 }
             }

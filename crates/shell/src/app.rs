@@ -11,7 +11,7 @@ use crate::win::{self, Call, Ev};
 use smooth_compose::{Bitmap, Gfx};
 use smooth_core::agents::{Agent, Phase};
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Agents, Config, DiskShows, Edge, Glass, Hide, Island, MotionSpeed, MotionStyle, Seat, Theme};
+use smooth_core::config::{Agents, AppsOn, Config, DiskShows, Edge, Glass, Hide, Island, MotionSpeed, MotionStyle, Seat, Theme};
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::tr;
 use smooth_core::release::{Memory, News, Version};
@@ -556,6 +556,7 @@ impl App {
             }
             Tick::Minute => {
                 self.st.now = util::local_now();
+                self.refresh_button_mode();
                 self.dirty |= topic::CLOCK | topic::AGENDA;
                 self.power();
                 self.screen_time();
@@ -616,6 +617,11 @@ impl App {
             }
             Tick::Haul => self.haul(),
             Tick::Look => {
+                // Snapping or moving with Win+Shift+Arrow can skip MOVESIZEEND.
+                // Re-enumerate windows only when one has crossed to another display.
+                if self.screens.len() > 1 && self.st.apps_on() != AppsOn::Everywhere && self.st.wins.iter().any(|w| wins::monitor_of(w.hwnd) != w.monitor) {
+                    self.windows();
+                }
                 self.look_around();
                 self.after(Tick::Look, 2000);
             }
@@ -1258,6 +1264,16 @@ impl App {
         jobs::wallpaper(&self.link, main, v);
     }
 
+    fn refresh_button_mode(&mut self) {
+        if self.st.cfg.bar.all_screens && self.st.cfg.bar.apps_on == AppsOn::Windows {
+            let old = self.st.apps_on();
+            self.st.windows_button_mode = taskbar::app_button_mode();
+            if self.st.apps_on() != old {
+                self.dirty |= topic::APPS | topic::VIEW;
+            }
+        }
+    }
+
     fn monitors(&self) -> Vec<util::Monitor> {
         let all = util::monitors();
         match self.run.screens {
@@ -1267,6 +1283,7 @@ impl App {
         }
     }
     fn build(&mut self) -> Result<()> {
+        self.refresh_button_mode();
         self.screens.clear();
         for m in self.monitors() {
             self.screens.push(Overlay::new(&self.gfx, &self.st, &m)?);
@@ -1288,6 +1305,7 @@ impl App {
     }
     /// Screens came, went or changed size.
     fn rebuild(&mut self) {
+        self.refresh_button_mode();
         let same = {
             let now = self.monitors();
             now.len() == self.screens.len() && now.iter().zip(&self.screens).all(|(a, b)| *a == b.m)
@@ -1309,6 +1327,7 @@ impl App {
             return;
         }
         self.start_over();
+        self.windows();
     }
     pub fn start_over(&mut self) {
         (self.shown, self.hover, self.pointer, self.focus, self.switch_cursor) = (Shown::default(), None, None, None, None);
@@ -1383,7 +1402,7 @@ impl App {
     /// Keep maximised windows off the bar, or keep an eye on whether they reach it.
     fn reserve(&mut self) {
         let c = &self.st.cfg;
-        wins::FOLLOW.store(c.bar.hide == Hide::Covered, Relaxed);
+        wins::FOLLOW.store(c.bar.hide == Hide::Covered || self.screens.len() > 1, Relaxed);
         let on = c.bar.reserve_space && c.bar.hide == Hide::Never && c.general.replace_taskbar && !self.run.trial;
         for s in &mut self.screens {
             s.reserve(&self.st, on);
@@ -1468,6 +1487,9 @@ impl App {
         }
         st.attention.retain(|h| owner.contains_key(h));
         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
+        if self.shown.panel.as_ref().is_some_and(|p| matches!(&p.what, What::Windows(id) if st.windows_on(id, p.monitor).is_empty())) {
+            self.close(false);
+        }
         self.activated();
         // The last window of the app that is being looked at is gone, so there is nothing to look at.
         if matches!(self.panel(), Some(What::Windows(id)) if !self.st.owner.values().any(|o| o == id)) {
@@ -2231,6 +2253,9 @@ impl App {
         }
         if was.bar.pins != now.bar.pins || was.bar.hidden_apps != now.bar.hidden_apps {
             self.windows();
+        }
+        if was.bar.apps_on != now.bar.apps_on {
+            self.refresh_button_mode();
         }
         if was.bar.pins != now.bar.pins || was.bar.start_pins != now.bar.start_pins {
             crate::search::pins_changed(&mut self.st);
