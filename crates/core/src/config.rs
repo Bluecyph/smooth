@@ -16,6 +16,23 @@ macro_rules! choice {
 }
 
 choice!(Edge { Bottom, Top });
+choice!(IdleDisplay { Weather, Date, Minimal });
+/// The previous static icon is now the resting frame of the hover animation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MinimalStyle {
+    Line,
+    #[default]
+    #[serde(alias = "static")]
+    Animated,
+}
+impl MinimalStyle {
+    pub const ALL: &'static [Self] = &[Self::Line, Self::Animated];
+}
+choice!(PillBorder { Classic, Gleam, Pearl, Accent, Off });
+choice!(BorderStrength { Normal, Subtle, Bright });
+choice!(AppIndicator { Line, Dots, Glow, Tile });
+choice!(GlowColor { BarAccent, Icon, Inverted });
 choice!(
     /// Which open apps the bar of a screen shows, when there is one on every screen. `MainAndOwn`: all of them on the
     /// main one, elsewhere those with a window there. `Own`: on each those with a window there; pins stay on the main one.
@@ -185,6 +202,13 @@ pub struct Look {
 #[serde(default)]
 pub struct Bar {
     pub edge: Edge,
+    /// Anchor the app group at the screen midpoint instead of centring the entire row.
+    pub center_apps: bool,
+    /// Shown only when the pill has no time-sensitive content.
+    pub idle_display: IdleDisplay,
+    pub minimal_style: MinimalStyle,
+    pub pill_border: PillBorder,
+    pub border_strength: BorderStrength,
     pub order: Vec<Island>,
     pub all_screens: bool,
     /// Only with a bar on every screen.
@@ -196,6 +220,9 @@ pub struct Bar {
     pub reserve_space: bool,
     /// App icon size in device-independent pixels.
     pub icon_size: f32,
+    /// How a running app differs from an unopened pin.
+    pub app_indicator: AppIndicator,
+    pub glow_color: GlowColor,
     pub magnify: bool,
     pub middle_click_closes: bool,
     pub labels: bool,
@@ -342,6 +369,11 @@ impl Default for Bar {
         use Island::*;
         Self {
             edge: Edge::Bottom,
+            center_apps: true,
+            idle_display: IdleDisplay::Weather,
+            minimal_style: MinimalStyle::default(),
+            pill_border: PillBorder::Classic,
+            border_strength: BorderStrength::Normal,
             order: vec![Disk, Memory, Cpu, Status, Pill, Apps, Ai],
             all_screens: true,
             apps_on: AppsOn::Windows,
@@ -349,6 +381,8 @@ impl Default for Bar {
             hide: Hide::Never,
             reserve_space: true,
             icon_size: 26.0,
+            app_indicator: AppIndicator::default(),
+            glow_color: GlowColor::BarAccent,
             magnify: true,
             middle_click_closes: false,
             labels: true,
@@ -482,6 +516,60 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn running_apps_default_to_line_and_preserve_saved_styles() {
+        assert_eq!(Config::default().bar.app_indicator, AppIndicator::Line);
+        let mut c = Config::parse("[bar]\ncenter_apps = true\napps_on = 'windows'\nidle_display = 'date'");
+        assert_eq!(c.bar.app_indicator, AppIndicator::Line);
+        assert_eq!(c.bar.glow_color, GlowColor::BarAccent);
+        for &style in AppIndicator::ALL {
+            c.bar.app_indicator = style;
+            for &color in GlowColor::ALL {
+                c.bar.glow_color = color;
+                assert_eq!(Config::parse(&toml::to_string(&c).unwrap()), c);
+            }
+        }
+    }
+
+    #[test]
+    fn pill_borders_are_independent_of_background_and_preserve_old_profiles() {
+        let mut c = Config::parse("[look]\nglass = 'solid'\ntint = 0.78\n[bar]\nidle_display = 'minimal'");
+        assert_eq!((c.bar.pill_border, c.bar.border_strength), (PillBorder::Classic, BorderStrength::Normal));
+        for &border in PillBorder::ALL {
+            for &strength in BorderStrength::ALL {
+                c.bar.pill_border = border;
+                c.bar.border_strength = strength;
+                let saved = Config::parse(&toml::to_string(&c).unwrap());
+                assert_eq!(saved, c);
+                assert_eq!((saved.look.glass, saved.look.tint, saved.bar.idle_display), (Glass::Solid, 0.78, IdleDisplay::Minimal));
+            }
+        }
+    }
+
+    #[test]
+    fn minimal_icon_style_survives_switching_idle_modes() {
+        let mut c = Config::parse("[bar]\nidle_display = 'minimal'");
+        assert_eq!(c.bar.minimal_style, MinimalStyle::Animated);
+        assert_eq!(Config::parse("[bar]\nidle_display = 'minimal'\nminimal_style = 'static'"), c);
+        for &style in MinimalStyle::ALL {
+            c.bar.minimal_style = style;
+            for &mode in IdleDisplay::ALL {
+                c.bar.idle_display = mode;
+                assert_eq!(Config::parse(&toml::to_string(&c).unwrap()), c);
+            }
+        }
+    }
+
+    #[test]
+    fn old_profiles_get_weather_and_can_choose_a_quieter_pill() {
+        let mut c = Config::parse("[bar]\ncenter_apps = true\nall_screens = true");
+        assert_eq!(c.bar.idle_display, IdleDisplay::Weather);
+        for &mode in IdleDisplay::ALL {
+            c.bar.idle_display = mode;
+            assert_eq!(Config::parse(&toml::to_string(&c).unwrap()), c);
+        }
+    }
+
     #[test]
     fn middle_click_keeps_the_old_default_and_remembers_the_choice() {
         let mut c = Config::parse("[bar]\nmagnify = false");

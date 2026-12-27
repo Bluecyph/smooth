@@ -530,6 +530,7 @@ impl App {
             self.cancel(Tick::Pill);
             self.at(Tick::Pill, t);
         }
+        self.sync_idle_twinkle();
         let dance = self.visible && !self.game && playing && !self.motion.reduced && self.screens.iter().any(|s| s.has_wave());
         let player = self.st.track.as_ref().filter(|_| dance).map(|t| t.app.clone());
         if player != self.listening {
@@ -729,6 +730,19 @@ impl App {
                 }
             }
             Tick::TrayMenu => self.tray_foreground(true),
+        }
+    }
+
+    /// Mouse motion need not invalidate the bar. Reconcile the animation both on
+    /// pointer events and after the page or its visibility changes.
+    pub fn sync_idle_twinkle(&mut self) {
+        let allowed = self.visible && !self.game && matches!(self.grab, crate::input::Grab::None);
+        let period = if allowed && crate::views::bar::animated_idle(&self.st) { self.motion.twinkle() } else { Duration::ZERO };
+        for s in &mut self.screens {
+            if let Some((_, pill)) = s.bar.iter_mut().find(|(i, _)| *i == Island::Pill) {
+                let over = s.side.shows(Island::Pill) && over_idle_icon(s.input, &pill.what, pill.rect, self.hover, self.pointer);
+                let _ = pill.page.twinkle(if over { period } else { Duration::ZERO });
+            }
         }
     }
 
@@ -2182,7 +2196,7 @@ impl App {
 
     /// Change the settings and do whatever follows from the change.
     pub fn set(&mut self, f: impl FnOnce(&mut Config)) {
-        let was = self.st.cfg.clone();
+        let mut was = self.st.cfg.clone();
         f(&mut self.st.cfg);
         self.st.cfg.repair();
         let now = self.st.cfg.clone();
@@ -2194,6 +2208,21 @@ impl App {
         if was.feeds.site_icons != now.feeds.site_icons || was.bar.pins != now.bar.pins || was.bar.start_pins != now.bar.start_pins || was.bar.icons != now.bar.icons {
             self.to.loader.reset_sites();
             self.st.icons.borrow_mut().retain(|key, _| !crate::icons::site_candidate(key));
+        }
+        if (was.bar.pill_border, was.bar.border_strength) != (now.bar.pill_border, now.bar.border_strength) {
+            for s in &mut self.screens {
+                if s.update_borders(&self.st).is_err() {
+                    self.after(Tick::Restyle, 0);
+                    break;
+                }
+            }
+            // The border change is handled. Leave all other settings comparisons intact.
+            was.bar.pill_border = now.bar.pill_border;
+            was.bar.border_strength = now.bar.border_strength;
+            if was == now {
+                self.dirty |= topic::VIEW;
+                return;
+            }
         }
         if was.look != now.look || was.general.language != now.general.language {
             if was.look.font != now.look.font {
@@ -2403,4 +2432,10 @@ mod tests {
         assert!(!power_source_changed(base, Some(bat(81, true, false, false, None))));
         assert!(!power_source_changed(None, None));
     }
+}
+
+/// The extended screen-edge target is useful for clicking, but a hover
+/// effect should only run inside the visible pill on the pointed display.
+fn over_idle_icon(input: isize, what: &What, r: Rect, hover: Option<(isize, Slot, Option<Place>)>, pointer: Option<(isize, f32, f32)>) -> bool {
+    matches!(what, What::Island(Island::Pill)) && matches!(hover, Some((win, Slot::Bar(Island::Pill), _)) if win == input) && pointer.is_some_and(|(win, x, y)| win == input && r.contains(x, y))
 }

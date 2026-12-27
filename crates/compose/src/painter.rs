@@ -3,7 +3,7 @@
 use crate::gfx::Gfx;
 use smooth_shapes::color::Color;
 use smooth_shapes::{rect, Rect};
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use windows::core::*;
@@ -181,13 +181,37 @@ pub struct Bitmap {
     pub h: u32,
     /// Premultiplied BGRA.
     pub bgra: Vec<u8>,
+    tint: OnceCell<Option<Color>>,
     gpu: RefCell<Option<(u64, ID2D1Bitmap1)>>,
 }
 
 impl Bitmap {
     pub fn new(w: u32, h: u32, bgra: Vec<u8>) -> Rc<Bitmap> {
         assert_eq!(bgra.len(), (w * h * 4) as usize);
-        Rc::new(Bitmap { w, h, bgra, gpu: RefCell::new(None) })
+        Rc::new(Bitmap { w, h, bgra, tint: OnceCell::new(), gpu: RefCell::new(None) })
+    }
+
+    /// Cache per image, including a neutral result. Replacing a custom icon
+    /// also replaces its tint, without retaining old images in a second cache.
+    pub fn icon_tint(&self) -> Option<Color> {
+        *self.tint.get_or_init(|| {
+            let mut rgba = Vec::with_capacity(self.bgra.len());
+            for &[b, g, r, a] in self.bgra.as_chunks::<4>().0 {
+                if a > 128 {
+                    let straight = |v: u8| ((v as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8;
+                    rgba.extend_from_slice(&[straight(r), straight(g), straight(b), a]);
+                }
+            }
+            smooth_shapes::color::accent(&rgba).or_else(|| {
+                // Monochrome icons have no dominant hue but still have an
+                // inverse brightness. Exclude transparent padding as above.
+                if rgba.is_empty() {
+                    return None;
+                }
+                let sum: u64 = rgba.as_chunks::<4>().0.iter().map(|p| p[0] as u64 + p[1] as u64 + p[2] as u64).sum();
+                Some(Color::BLACK.mix(Color::WHITE, sum as f32 / (rgba.len() / 4) as f32 / 765.0))
+            })
+        })
     }
 }
 
@@ -256,6 +280,25 @@ impl<'a> Painter<'a> {
             unsafe { self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &b) }
         }
     }
+    /// Direct2D equivalent of the compositor border, for static previews.
+    pub fn rim(&self, a: Rect, radius: f32, rim: crate::glass::Rim) {
+        let a = a.inset(0.5, 0.5);
+        if a.w <= 0.0 || a.h <= 0.0 {
+            return;
+        }
+        let q = (radius - 0.5).max(0.0).min(a.w / 2.0).min(a.h / 2.0);
+        let end = if rim.diagonal {
+            // Project the diagonal in unit coordinates before stretching to the pill.
+            let k = 2.0 * a.w * a.h / (a.w * a.w + a.h * a.h);
+            (a.x + k * a.h, a.y + k * a.w)
+        } else {
+            (a.x, a.bottom())
+        };
+        let stops = [(0.0, rim.from), (if rim.mirror { 0.5 } else { 1.0 }, rim.to), (1.0, rim.from)];
+        if let Some(b) = self.gradient(&stops[..if rim.mirror { 3 } else { 2 }], (a.x, a.y), end) {
+            unsafe { self.dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &b, 1.0, None) }
+        }
+    }
     pub fn stroke(&self, a: Rect, radius: f32, width: f32, col: Color) {
         let a = a.inset(width / 2.0, width / 2.0);
         let q = (radius - width / 2.0).max(0.0).min(a.w / 2.0).min(a.h / 2.0);
@@ -263,9 +306,29 @@ impl<'a> Painter<'a> {
             unsafe { self.dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &b, width, None) }
         }
     }
+    pub fn line(&self, start: (f32, f32), end: (f32, f32), width: f32, col: Color) {
+        if let Some(b) = self.brush(col) {
+            unsafe { self.dc.DrawLine(v2(start.0, start.1), v2(end.0, end.1), &b, width, None) }
+        }
+    }
     pub fn circle(&self, x: f32, y: f32, radius: f32, col: Color) {
         if let Some(b) = self.brush(col) {
             unsafe { self.dc.FillEllipse(&D2D1_ELLIPSE { point: v2(x, y), radiusX: radius, radiusY: radius }, &b) }
+        }
+    }
+    /// An elliptical light with a soft, fully transparent edge.
+    pub fn glow(&self, a: Rect, col: Color) {
+        if !self.sees(a) || a.w <= 0.0 || a.h <= 0.0 {
+            return;
+        }
+        let stops = [(0.0, 1.0), (0.45, 0.96), (0.66, 0.76), (0.84, 0.30), (0.94, 0.07), (1.0, 0.0)].map(|(position, opacity)| D2D1_GRADIENT_STOP { position, color: c(col.alpha(col.a * opacity)) });
+        let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center: v2(a.cx(), a.cy()), gradientOriginOffset: v2(0.0, 0.0), radiusX: a.w * 0.5, radiusY: a.h * 0.5 };
+        unsafe {
+            let Ok(target) = self.dc.cast::<ID2D1RenderTarget>() else { return };
+            let Ok(colors) = target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
+            if let Ok(brush) = target.CreateRadialGradientBrush(&props, None, &colors) {
+                self.dc.FillRectangle(&r(a), &brush);
+            }
         }
     }
     fn path(&self, build: impl FnOnce(&ID2D1GeometrySink)) -> Option<ID2D1PathGeometry1> {
@@ -277,6 +340,23 @@ impl<'a> Painter<'a> {
             Some(g)
         }
     }
+    /// Four tapered points, with a small round cap at each tip.
+    pub fn sparkle(&self, a: Rect, col: Color) {
+        let at = |x: f32, y: f32| v2(a.cx() + x * a.w * 0.5, a.cy() + y * a.h * 0.5);
+        let g = self.path(|s| unsafe {
+            s.BeginFigure(at(-0.065, -0.92), D2D1_FIGURE_BEGIN_FILLED);
+            for (x, y) in [(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)] {
+                let turn = |a: f32, b: f32| at(x * a - y * b, y * a + x * b);
+                s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: turn(1.02, -0.04), point2: turn(1.02, 0.04), point3: turn(0.92, 0.065) });
+                s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: turn(0.32, 0.23), point2: turn(0.23, 0.32), point3: turn(0.065, 0.92) });
+            }
+            s.EndFigure(D2D1_FIGURE_END_CLOSED);
+        });
+        if let (Some(g), Some(b)) = (g, self.brush(col)) {
+            unsafe { self.dc.FillGeometry(&g, &b, None) }
+        }
+    }
+
     /// An arc from twelve o'clock, clockwise; `from` and `to` in 0..=1.
     #[allow(clippy::too_many_arguments)]
     pub fn arc(&self, x: f32, y: f32, radius: f32, width: f32, from: f32, to: f32, col: Color) {
@@ -466,7 +546,7 @@ impl<'a> Painter<'a> {
     }
     /// Black pixels of a rounded, blurred box: the shadow texture.
     pub(crate) fn raw(&self, w: u32, h: u32, bgra: &[u8]) {
-        let b = Bitmap { w, h, bgra: bgra.to_vec(), gpu: RefCell::new(None) };
+        let b = Bitmap { w, h, bgra: bgra.to_vec(), tint: OnceCell::new(), gpu: RefCell::new(None) };
         if let Some(img) = self.upload(&b) {
             unsafe { self.dc.DrawBitmap(&img, Some(&r(rect(0.0, 0.0, w as f32 / self.scale, h as f32 / self.scale))), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None) }
         }
@@ -478,5 +558,21 @@ impl Drop for Painter<'_> {
         while !self.clips.is_empty() {
             self.unclip();
         }
+    }
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+    #[test]
+    fn tint_respects_bgra_alpha_and_neutral_icons() {
+        let red = Bitmap::new(2, 1, vec![0, 0, 180, 180, 80, 0, 0, 80]);
+        let tint = red.icon_tint().unwrap();
+        assert!(tint.r > tint.b && tint.r > tint.g);
+        assert_eq!(red.icon_tint(), Bitmap::new(1, 1, vec![0, 0, 255, 255]).icon_tint());
+        let blue = Bitmap::new(1, 1, vec![255, 0, 0, 255]).icon_tint().unwrap();
+        assert!(blue.b > blue.r && blue.b > blue.g);
+        assert_eq!(Bitmap::new(2, 1, vec![230, 230, 230, 230, 0, 0, 0, 0]).icon_tint(), Some(Color::WHITE));
+        assert_eq!(Bitmap::new(1, 1, vec![0, 0, 0, 0]).icon_tint(), None);
     }
 }
