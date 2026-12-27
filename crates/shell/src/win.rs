@@ -355,7 +355,8 @@ pub fn region(input: isize, origin: (i32, i32), boxes: &[(i32, i32, i32, i32, i3
     unsafe {
         let all = CreateRectRgn(0, 0, 0, 0);
         for (l, t, r, b, q) in boxes {
-            let one = CreateRoundRectRgn(*l - ox, *t - oy, *r - ox + 1, *b - oy + 1, *q * 2, *q * 2);
+            // Rectangular strips use exclusive right/bottom bounds, including a one-pixel reveal edge.
+            let one = if *q == 0 { CreateRectRgn(*l - ox, *t - oy, *r - ox, *b - oy) } else { CreateRoundRectRgn(*l - ox, *t - oy, *r - ox + 1, *b - oy + 1, *q * 2, *q * 2) };
             CombineRgn(Some(all), Some(all), Some(one), RGN_OR);
             let _ = DeleteObject(one.into());
         }

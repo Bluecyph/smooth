@@ -304,8 +304,25 @@ pub struct Alerts {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Games {
+    /// Activate the choices below when a full-screen game is detected.
     pub step_aside: bool,
     pub exes: Vec<String>,
+    /// Keep an already recognised game active while working on a different monitor.
+    pub stay_active: bool,
+    pub hide_bar: bool,
+    pub all_screens: bool,
+    pub allow_reveal: bool,
+    /// Each key also requires its normal shortcut to be enabled.
+    pub win_key: bool,
+    pub alt_tab: bool,
+    pub media_keys: bool,
+    pub clips_key: bool,
+    pub show_notifications: bool,
+    pub show_shots: bool,
+    pub update_notices: bool,
+    pub timer_sound: bool,
+    pub live_stats: bool,
+    pub music_animation: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -422,7 +439,24 @@ impl Default for Alerts {
 }
 impl Default for Games {
     fn default() -> Self {
-        Self { step_aside: true, exes: vec![] }
+        Self {
+            step_aside: true,
+            exes: vec![],
+            stay_active: false,
+            hide_bar: true,
+            all_screens: false,
+            allow_reveal: false,
+            win_key: false,
+            alt_tab: false,
+            media_keys: false,
+            clips_key: false,
+            show_notifications: false,
+            show_shots: false,
+            update_notices: false,
+            timer_sound: true,
+            live_stats: false,
+            music_animation: false,
+        }
     }
 }
 impl Default for Feeds {
@@ -538,6 +572,35 @@ mod tests {
         assert!(c.bar.call_controls && !c.bar.center_apps);
         c.bar.call_controls = false;
         assert_eq!(Config::parse(&toml::to_string(&c).unwrap()), c);
+    }
+
+    #[test]
+    fn game_mode_preserves_old_choices_and_saves_independent_controls() {
+        let mut c = Config::parse("[games]\nstep_aside = false\nexes = ['example.exe']");
+        assert_eq!(c.games, Games { step_aside: false, exes: vec!["example.exe".into()], ..Default::default() });
+        let base = c.clone();
+        c.games = Games {
+            step_aside: true,
+            exes: c.games.exes.clone(),
+            stay_active: true,
+            hide_bar: false,
+            all_screens: true,
+            allow_reveal: true,
+            win_key: true,
+            alt_tab: true,
+            media_keys: true,
+            clips_key: true,
+            show_notifications: true,
+            show_shots: true,
+            update_notices: true,
+            timer_sound: false,
+            live_stats: true,
+            music_animation: true,
+        };
+        c.repair();
+        let saved = Config::parse(&toml::to_string_pretty(&c).unwrap());
+        assert_eq!(saved, c);
+        assert_eq!((c.general, c.bar, c.feeds, c.alerts), (base.general, base.bar, base.feeds, base.alerts));
     }
 
     #[test]

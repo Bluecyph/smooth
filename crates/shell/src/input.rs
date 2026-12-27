@@ -62,6 +62,9 @@ impl App {
             Ev::Move(h, x, y) => self.moved(h, x, y),
             Ev::Leave(h) => {
                 // Automatic checks only pretend to have a pointer, so Windows says it is not here.
+                if !self.run.hands_off {
+                    self.cancel(Tick::Reveal(h));
+                }
                 if matches!(self.grab, Grab::None) && !self.run.hands_off {
                     if let Some(n) = self.index(h) {
                         self.point(n, None);
@@ -84,18 +87,19 @@ impl App {
 
     /// The pointer moved on screen `n`; if the bar is away, see whether it is being called.
     fn at_the_edge(&mut self, n: usize) {
-        // What is full screen has the edge to itself: a video has buttons there, and in a game the
-        // pointer goes anywhere without being seen.
-        if self.screens[n].side == Side::Here || self.waiting(Tick::Reveal) || self.covered.contains(&self.screens[n].m.id) {
+        // Videos and games with edge reveal disabled keep their last row of pixels.
+        let s = &self.screens[n];
+        if s.side == Side::Here {
             return;
         }
-        // While the bar is away, a panel in the middle of the screen hears the pointer too.
-        if !self.at_edge(&self.screens[n]) {
-            return;
+        let timer = Tick::Reveal(s.input);
+        if s.cover.blocks_edge() || !self.at_edge(s) {
+            self.cancel(timer);
+        } else {
+            // Moving along the same edge keeps the original deadline. A pass across it
+            // to another screen should not wake either the glow or the bar.
+            self.after(timer, 90);
         }
-        let x = self.screens[n].point(self.last.0 - self.screens[n].m.x, 0).0;
-        self.screens[n].touched(&self.st, self.motion, x);
-        self.after(Tick::Reveal, 30);
     }
     fn moved(&mut self, h: isize, sx: i32, sy: i32) {
         let Some(n) = self.index(h) else { return };
@@ -1138,7 +1142,7 @@ impl App {
             self.open(What::Switcher, Some(self.here()), None);
         }
     }
-    fn end_switch(&mut self, back: bool) {
+    pub(crate) fn end_switch(&mut self, back: bool) {
         if self.panel() == Some(&What::Switcher) {
             self.close(back);
         } else {
