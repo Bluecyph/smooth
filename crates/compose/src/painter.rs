@@ -3,7 +3,7 @@
 use crate::gfx::Gfx;
 use smooth_shapes::color::Color;
 use smooth_shapes::{rect, Rect};
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use windows::core::*;
@@ -181,13 +181,37 @@ pub struct Bitmap {
     pub h: u32,
     /// Premultiplied BGRA.
     pub bgra: Vec<u8>,
+    tint: OnceCell<Option<Color>>,
     gpu: RefCell<Option<(u64, ID2D1Bitmap1)>>,
 }
 
 impl Bitmap {
     pub fn new(w: u32, h: u32, bgra: Vec<u8>) -> Rc<Bitmap> {
         assert_eq!(bgra.len(), (w * h * 4) as usize);
-        Rc::new(Bitmap { w, h, bgra, gpu: RefCell::new(None) })
+        Rc::new(Bitmap { w, h, bgra, tint: OnceCell::new(), gpu: RefCell::new(None) })
+    }
+
+    /// Cache per image, including a neutral result. Replacing a custom icon
+    /// also replaces its tint, without retaining old images in a second cache.
+    pub fn icon_tint(&self) -> Option<Color> {
+        *self.tint.get_or_init(|| {
+            let mut rgba = Vec::with_capacity(self.bgra.len());
+            for &[b, g, r, a] in self.bgra.as_chunks::<4>().0 {
+                if a > 128 {
+                    let straight = |v: u8| ((v as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8;
+                    rgba.extend_from_slice(&[straight(r), straight(g), straight(b), a]);
+                }
+            }
+            smooth_shapes::color::accent(&rgba).or_else(|| {
+                // Monochrome icons have no dominant hue but still have an
+                // inverse brightness. Exclude transparent padding as above.
+                if rgba.is_empty() {
+                    return None;
+                }
+                let sum: u64 = rgba.as_chunks::<4>().0.iter().map(|p| p[0] as u64 + p[1] as u64 + p[2] as u64).sum();
+                Some(Color::BLACK.mix(Color::WHITE, sum as f32 / (rgba.len() / 4) as f32 / 765.0))
+            })
+        })
     }
 }
 
@@ -261,6 +285,11 @@ impl<'a> Painter<'a> {
         let q = (radius - width / 2.0).max(0.0).min(a.w / 2.0).min(a.h / 2.0);
         if let Some(b) = self.brush(col) {
             unsafe { self.dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &b, width, None) }
+        }
+    }
+    pub fn line(&self, start: (f32, f32), end: (f32, f32), width: f32, col: Color) {
+        if let Some(b) = self.brush(col) {
+            unsafe { self.dc.DrawLine(v2(start.0, start.1), v2(end.0, end.1), &b, width, None) }
         }
     }
     pub fn circle(&self, x: f32, y: f32, radius: f32, col: Color) {
@@ -466,7 +495,7 @@ impl<'a> Painter<'a> {
     }
     /// Black pixels of a rounded, blurred box: the shadow texture.
     pub(crate) fn raw(&self, w: u32, h: u32, bgra: &[u8]) {
-        let b = Bitmap { w, h, bgra: bgra.to_vec(), gpu: RefCell::new(None) };
+        let b = Bitmap { w, h, bgra: bgra.to_vec(), tint: OnceCell::new(), gpu: RefCell::new(None) };
         if let Some(img) = self.upload(&b) {
             unsafe { self.dc.DrawBitmap(&img, Some(&r(rect(0.0, 0.0, w as f32 / self.scale, h as f32 / self.scale))), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None) }
         }
@@ -478,5 +507,21 @@ impl Drop for Painter<'_> {
         while !self.clips.is_empty() {
             self.unclip();
         }
+    }
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+    #[test]
+    fn tint_respects_bgra_alpha_and_neutral_icons() {
+        let red = Bitmap::new(2, 1, vec![0, 0, 180, 180, 80, 0, 0, 80]);
+        let tint = red.icon_tint().unwrap();
+        assert!(tint.r > tint.b && tint.r > tint.g);
+        assert_eq!(red.icon_tint(), Bitmap::new(1, 1, vec![0, 0, 255, 255]).icon_tint());
+        let blue = Bitmap::new(1, 1, vec![255, 0, 0, 255]).icon_tint().unwrap();
+        assert!(blue.b > blue.r && blue.b > blue.g);
+        assert_eq!(Bitmap::new(2, 1, vec![230, 230, 230, 230, 0, 0, 0, 0]).icon_tint(), Some(Color::WHITE));
+        assert_eq!(Bitmap::new(1, 1, vec![0, 0, 0, 0]).icon_tint(), None);
     }
 }

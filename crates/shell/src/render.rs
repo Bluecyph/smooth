@@ -88,6 +88,10 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
     let island = |s: &str| Island::ALL.iter().copied().find(|i| format!("{i:?}").to_lowercase() == s);
     Some(vec![match name {
         "bar" => return Some(vec![]),
+        "ai-rings" => {
+            st.cfg.ai.detail = smooth_core::config::Detail::Rings;
+            What::Island(Island::Ai)
+        }
         "home" => What::Home,
         "month" => {
             st.month = true;
