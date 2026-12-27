@@ -585,6 +585,9 @@ impl App {
                 let target = self.music_target();
                 if target != self.st.media_hover {
                     self.st.media_hover = target;
+                    if target.is_some() {
+                        self.check_spotify();
+                    }
                     self.dirty |= topic::PILL;
                 }
             }
@@ -1002,7 +1005,7 @@ impl App {
                 st.track = t;
                 if changed {
                     st.like = Default::default();
-                    if self.panel() == Some(&What::Home) {
+                    if self.panel() == Some(&What::Home) || self.st.media_hover.is_some() {
                         self.check_spotify();
                     }
                 }

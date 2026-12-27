@@ -93,6 +93,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
     let island = |s: &str| Island::ALL.iter().copied().find(|i| format!("{i:?}").to_lowercase() == s);
     Some(vec![match name {
         "bar" => return Some(vec![]),
+        "home" => What::Home,
         "spotify-title" | "spotify-hover" | "spotify-paused" | "spotify-short" => {
             st.code = None;
             st.events.clear();
@@ -105,9 +106,9 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                 track.can_prev = false;
             }
             st.players.push(os::media::Player { key: 1, app: track.app.clone(), playing: track.playing, can_play_pause: true, can_prev: track.can_prev, can_next: true });
+            st.like = if name == "spotify-paused" { os::spotify::Status::Saved } else { os::spotify::Status::Ready };
             What::Island(Island::Pill)
         }
-        "home" => What::Home,
         "spotify" | "spotify-saved" | "spotify-warning" => {
             st.track.as_mut()?.app = "Spotify.exe".into();
             st.like = match name {
@@ -311,19 +312,26 @@ fn music_hover_keeps_the_controls_on_the_same_display_and_session() {
     let controls = &row.spots;
     assert_eq!(controls.len(), 4);
     assert!(matches!(controls[0].act, Act::Toggle(What::Home)));
-    assert!(matches!(controls[1].act, Act::Media(Cmd::Preview(1, Button::Previous))));
-    assert!(matches!(controls[2].act, Act::Media(Cmd::Preview(1, Button::Pause))));
-    assert!(matches!(controls[3].act, Act::Media(Cmd::Preview(1, Button::Next))));
+    assert!(matches!(controls[1].act, Act::Media(Cmd::Preview(1, Button::Pause))));
+    assert!(matches!(controls[2].act, Act::Media(Cmd::Preview(1, Button::Next))));
+    assert!(matches!(controls[3].act, Act::Like(_)));
+    let artist = std::mem::take(&mut st.track.as_mut().unwrap().artist);
+    let (_, pending) = show(&st, 1);
+    assert_eq!(pending.spots.len(), 3);
+    assert_eq!(pending.spots[2].r, controls[2].r);
+    st.track.as_mut().unwrap().artist = artist;
     st.track.as_mut().unwrap().title = "A much longer song title".repeat(3);
     st.players[0].playing = false;
     st.track.as_mut().unwrap().playing = false;
     st.own = vec![OwnEvent { start: st.now + 120, title: "Meeting".into() }];
+    st.like = os::spotify::Status::Saved;
     let (after, paused) = show(&st, 1);
     assert_eq!(width, after);
     assert_eq!(views::change(&key, &views::key(&st, &pill, 1)), views::Change::InPlace);
-    assert!(matches!(paused.spots[2].act, Act::Media(Cmd::Preview(1, Button::Play))));
-    assert_eq!(paused.spots[2].r, controls[2].r);
-    assert_ne!(paused.spots[3].label, controls[3].label);
+    assert!(matches!(paused.spots[1].act, Act::Media(Cmd::Preview(1, Button::Play))));
+    assert_eq!(paused.spots[1].r, controls[1].r);
+    assert_ne!(paused.spots[2].label, controls[2].label);
+    assert!(matches!(paused.spots[3].act, Act::None));
     assert!(matches!(st.pill_on(2), Pill::Next(..)));
     st.volume_until = Some(Instant::now() + Duration::from_secs(1));
     assert_eq!(st.pill_on(1), Pill::Volume);
@@ -339,6 +347,7 @@ fn music_hover_keeps_the_controls_on_the_same_display_and_session() {
     st.players[0].app = "Another.exe".into();
     st.track.as_mut().unwrap().app = "Another.exe".into();
     assert!(matches!(show(&st, 1).1.spots[1].act, Act::Media(Cmd::Preview(1, Button::Previous))));
+    assert!(!show(&st, 1).1.spots.iter().any(|s| matches!(s.act, Act::Like(_))));
     st.media_hover = None;
     assert!(show(&st, 1).0 > width);
     assert_eq!(show(&st, 1).1.spots.len(), 1);

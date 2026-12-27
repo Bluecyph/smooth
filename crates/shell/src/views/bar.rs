@@ -592,14 +592,19 @@ pub fn music(ui: &mut Ui, area: Rect, controls: bool) {
     }
 }
 
-/// Inline controls use the same Windows session as
+/// Inline controls use the same Windows session and verified Spotify heart as
 /// the app preview. The cover and live waveform stay in their original places.
 fn playback(ui: &mut Ui, area: Rect, player: &smooth_platform::media::Player, t: &smooth_platform::media::Track) {
     use smooth_platform::media::{Button, Cmd};
+    use smooth_platform::spotify::Song;
+    let spotify = Song::is_desktop(t);
     let step = (area.w / 3.0).min(46.0);
     let mut row = area.center(step * 3.0, 32.0);
     let middle = if player.playing { (Button::Pause, g::PAUSE, tr("Pause")) } else { (Button::Play, g::PLAY, tr("Play")) };
     for (enabled, (button, glyph, label)) in [(player.can_prev, (Button::Previous, g::PREV, tr("Previous"))), (player.can_play_pause, middle), (player.can_next, (Button::Next, g::NEXT, tr("Next")))] {
+        if spotify && button == Button::Previous {
+            continue;
+        }
         let r = row.cut_left(step).center(step.min(34.0), 32.0);
         let size = if matches!(button, Button::Play | Button::Pause) { 16.0 } else { 14.0 };
         ui.p.icon(glyph, r, size, if enabled { ui.c.text } else { ui.c.faint });
@@ -611,6 +616,15 @@ fn playback(ui: &mut Ui, area: Rect, player: &smooth_platform::media::Player, t:
         let name = format!("{label} · {} · {}", t.title, t.artist);
         let s = ui.spot(r, &name, 16.0, Act::Media(Cmd::Preview(player.key, button)));
         s.tip = Some(label.into());
+    }
+    if spotify {
+        let r = row.center(step.min(34.0), 32.0);
+        if let Some(song) = Song::from_track(t) {
+            super::home::like_button(ui, r, song, true);
+        } else {
+            // Keep the layout still while Spotify fills in the new track's artist.
+            ui.p.icon(g::HEART, r, 17.0, ui.c.faint);
+        }
     }
 }
 
@@ -669,7 +683,7 @@ fn pill(f: &mut Flow, st: &State, monitor: isize) {
             } else {
                 let w = f.sh.measure(&t.title, 13.0, 600, None).0.max(f.sh.measure(&t.artist, 11.5, 400, None).0).ceil() + 2.0;
                 // The same footprint for the song and all three buttons.
-                let min = if st.cfg.home.media { 94.0 } else { 62.0 };
+                let min = if st.cfg.home.media && smooth_platform::spotify::Song::is_desktop(t) { 94.0 } else { 62.0 };
                 w.clamp(min, 210.0) + 22.0
             };
             f.add(width, |ui, r| ui.out.music = Some((r, hover.is_some())));

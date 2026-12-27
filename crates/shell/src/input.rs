@@ -396,7 +396,7 @@ impl App {
             }
             _ => {
                 // Give transport buttons local press feedback without bouncing the glass.
-                let transport = slot == Slot::Bar(Island::Pill) && matches!(spot.act, Act::Media(_) | Act::None);
+                let transport = slot == Slot::Bar(Island::Pill) && matches!(spot.act, Act::Media(_) | Act::Like(_) | Act::None);
                 if button == Button::Left && matches!(slot, Slot::Bar(_)) && !transport {
                     self.squeeze(n, slot, true);
                 }
