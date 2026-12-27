@@ -129,6 +129,10 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
     let island = |s: &str| Island::ALL.iter().copied().find(|i| format!("{i:?}").to_lowercase() == s);
     Some(vec![match name {
         "bar" => return Some(vec![]),
+        "ai-rings" => {
+            st.cfg.ai.detail = smooth_core::config::Detail::Rings;
+            What::Island(Island::Ai)
+        }
         "bar-idle" | "bar-date" | "bar-minimal" | "bar-offline" | "bar-pin" | "pill-minimal" => {
             st.track = None;
             st.code = None;

@@ -297,19 +297,69 @@ fn limits(ui: &mut Ui, mut a: Rect) {
     }
     ui.out.body = Some((a, plans_height(st)));
 }
+pub(super) fn reset_time(w: &Window, now: i64) -> String {
+    match w.resets_at {
+        0 => String::new(),
+        t if t > now => tr("resets in {}").replace("{}", &span(t - now)),
+        _ => tr("just reset").into(),
+    }
+}
+
+/// Windows lists the Codex package as ChatGPT. The app ID also works before
+/// the Start menu has loaded. Older installs may have a different shortcut.
+const CODEX_APP: &str = "OpenAI.Codex_2p2nqsd0c76g0!App";
+
+fn codex_icon_id(st: &State) -> &str {
+    let named = |name: &str| st.apps.iter().find(|a| a.name.eq_ignore_ascii_case(name));
+    let package = st.apps.iter().find(|a| a.id.eq_ignore_ascii_case(CODEX_APP));
+    package.or_else(|| named("ChatGPT")).or_else(|| named("Codex")).map_or(CODEX_APP, |a| a.id.as_str())
+}
+
+/// Share the local app icon between the bar and the account header. A CLI
+/// can report limits without its desktop companion being installed.
+pub(super) fn provider_icon(ui: &Ui, p: &Plan, r: Rect) {
+    use smooth_core::color::rgb;
+    if !ui.p.sees(r) {
+        return;
+    }
+    let name = if p.maker.is_empty() { &p.name } else { &p.maker };
+    if name.eq_ignore_ascii_case("Codex") {
+        if let Some(icon) = ui.st.icon(codex_icon_id(ui.st)) {
+            // Windows can return a white or black glyph on transparency.
+            // Smooth's palette need not match the Windows theme.
+            if icon.icon_tint().is_some_and(|ink| ink.contrast(ui.c.text) > 4.5) {
+                ui.p.circle(r.cx(), r.cy(), r.h * 0.59, ui.c.text);
+            }
+            ui.p.image_fit(&icon, r, 1.0);
+        } else {
+            letter(ui.p, &ui.c, name, r);
+        }
+        return;
+    }
+    let apps = &ui.st.apps;
+    let app = apps.iter().find(|a| a.name.eq_ignore_ascii_case(name)).or_else(|| apps.iter().find(|a| a.name.strip_prefix(name).is_some_and(|s| s.starts_with(' '))));
+    if let Some(icon) = app.and_then(|a| ui.st.icon(&a.id)) {
+        ui.p.image_fit(&icon, r, 1.0);
+    } else if name.eq_ignore_ascii_case("Claude") {
+        let (x, y, radius) = (r.cx(), r.cy(), r.h * 0.49);
+        let ink = rgb(if ui.c.dark { 0xf0976f } else { 0xc8542d });
+        for i in 0..6 {
+            let (dx, dy) = ((i as f32 + 0.24) * std::f32::consts::FRAC_PI_6).sin_cos();
+            let (dx, dy) = (dx * radius, dy * radius);
+            ui.p.line((x - dx, y - dy), (x + dx, y + dy), r.h * 0.105, ink);
+        }
+    } else {
+        letter(ui.p, &ui.c, name, r);
+    }
+}
+
 fn plan(ui: &mut Ui, r: Rect, p: &Plan) {
     let (st, c, now) = (ui.st, ui.c, utc(ui.st));
     ui.card(r);
     let mut q = r.inset(15.0, 13.0);
     let mut h = q.cut_top(HEAD).inset(0.0, 1.0);
     h.h = 22.0;
-    // The program of that service lends its icon, if it is here.
-    let app = st.apps.iter().find(|a| a.name.eq_ignore_ascii_case(&p.maker)).or_else(|| st.apps.iter().find(|a| a.name.starts_with(&p.maker)));
-    let icon = h.cut_left(22.0);
-    match app {
-        Some(a) => ui.picture(&IconRef::App(a.id.clone()), icon),
-        None => letter(ui.p, &c, &p.maker, icon),
-    }
+    provider_icon(ui, p, h.cut_left(22.0));
     h.cut_left(9.0);
     if now - p.seen > 1800 {
         let old = tr("Last seen {} ago").replace("{}", &span(now - p.seen));
@@ -328,12 +378,7 @@ fn plan(ui: &mut Ui, r: Rect, p: &Plan) {
         let shown = st.cfg.ai.shown(v);
         let mut t = l.cut_top(20.0);
         ui.right(&percent(shown), t.cut_right(42.0), 13.0, 600, if v > 0.8 { load_color(&c, v) } else { c.text });
-        let left = w.resets_at - now;
-        let when = match left {
-            _ if w.resets_at == 0 => String::new(),
-            1.. => tr("resets in {}").replace("{}", &span(left)),
-            _ => tr("just reset").into(),
-        };
+        let when = reset_time(&w, now);
         let long = ui.p.measure(&when, 12.0, 400) + 6.0;
         ui.right(&when, t.cut_right(long), 12.0, 400, c.faint);
         ui.text(&window_name(&w), t, 13.0, 400, c.dim);
@@ -548,6 +593,21 @@ pub fn body(ui: &mut Ui, w: &What) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_uses_the_chatgpt_package_before_shortcut_aliases() {
+        let mut st = example();
+        let app = |id: &str, name: &str| smooth_platform::apps::App { id: id.into(), name: name.into(), ..Default::default() };
+        assert_eq!(codex_icon_id(&st), CODEX_APP);
+        st.apps.push(app("unrelated", "Codex Tools"));
+        assert_eq!(codex_icon_id(&st), CODEX_APP);
+        st.apps.push(app("old", "Codex"));
+        assert_eq!(codex_icon_id(&st), "old");
+        st.apps.push(app("desktop", "ChatGPT"));
+        assert_eq!(codex_icon_id(&st), "desktop");
+        st.apps.push(app(CODEX_APP, "ChatGPT"));
+        assert_eq!(codex_icon_id(&st), CODEX_APP);
+    }
 
     fn example() -> State {
         let mut st = State::new(Default::default(), smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });

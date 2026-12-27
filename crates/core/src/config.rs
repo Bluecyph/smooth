@@ -52,7 +52,7 @@ choice!(
     Count { Left, Used }
 );
 choice!(
-    /// How much of the AI limits the bar shows: only rings, one inside the other, or also words.
+    /// One icon ring per visible account, percentages, or percentages with names.
     Detail { Rings, Numbers, Names }
 );
 choice!(
