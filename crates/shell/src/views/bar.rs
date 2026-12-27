@@ -96,14 +96,25 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, i: Island) -> (f32, f32) {
 pub fn draw(ui: &mut Ui, i: Island) {
     let (st, ctx, c, h) = (ui.st, ui.ctx, ui.c, ui.p.area().h);
     let sh = ui.p.shared();
-    if let Some(whole) = whole(st, i) {
-        let a = ui.p.area();
+    if let Some(whole) = whole(st, i, ctx.monitor) {
+        let mut a = ui.p.area();
+        let song = i == Island::Pill && st.pill_on(ctx.monitor) == Pill::Media && a.w > COMPACT + 1.0;
+        let controls = song && st.controls_on(ctx.monitor).is_some();
+        if controls {
+            // Keep the cover as a distinct Home button. Bare space between
+            // controls can still be used to drag the pill.
+            a.w = 40.0;
+        }
         let s = ui.spot(a, &whole.0, a.h / 2.0, whole.1);
+        if song {
+            // Avoid lighting up the entire pill just before the buttons appear.
+            s.glow = None;
+        }
         s.alt = Act::Open(What::Menu(Menu::Bar));
         s.detail = detail(st, i);
         s.take = st.shot.map(|s| s.id).filter(|_| i == Island::Pill && st.pill() == Pill::Shot);
         // Without words on it, it says them when pointed at.
-        if i == Island::ShowDesktop {
+        if i == Island::ShowDesktop || controls {
             s.tip = Some(s.label.clone());
         }
     }
@@ -174,10 +185,10 @@ fn detail(st: &State, i: Island) -> String {
 }
 
 /// Islands that are one big button: what they are called and what they open.
-fn whole(st: &State, i: Island) -> Option<(String, Act)> {
+fn whole(st: &State, i: Island, monitor: isize) -> Option<(String, Act)> {
     let w = |s: &'static str| Some((tr(s).to_string(), Act::Toggle(What::Widget(i))));
     match i {
-        Island::Pill => Some(match st.pill() {
+        Island::Pill => Some(match st.pill_on(monitor) {
             Pill::Toast => {
                 let t = st.toast.as_ref()?;
                 (
@@ -521,7 +532,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
     let c = f.c;
     let day = Date::of(st.now);
     match i {
-        Island::Pill => return pill(f, st),
+        Island::Pill => return pill(f, st, ctx.monitor),
         Island::Apps => return apps(f, st, ctx),
         Island::Tray => return tray(f, st, ctx),
         Island::Ai => return ai_limits(f, st),
@@ -926,9 +937,68 @@ pub fn shot_place(st: &State) -> Option<Rect> {
     Some(rect(SHOT_GAP, (H - SHOT_H) / 2.0, w, SHOT_H))
 }
 
-fn pill(f: &mut Flow, st: &State) {
+pub fn music(ui: &mut Ui, area: Rect, controls: bool) {
+    let st = ui.st;
+    let Some(t) = &st.track else { return };
+    if controls {
+        if let Some(player) = st.pill_player() {
+            playback(ui, area, player, t);
+        }
+        return;
+    }
+    let r = rect(area.x + 8.0, area.y, area.w - 22.0, area.h);
+    let (title, artist) = two_lines(r);
+    let title = if t.artist.is_empty() { r } else { title };
+    let style = Ui::style(13.0, 600, ui.c.text, Align::Left);
+    if st.cfg.look.marquee && st.look.animations && ui.p.measure(&t.title, 13.0, 600) > r.w {
+        ui.out.marquee = Some((title, t.title.clone(), style));
+    } else {
+        ui.p.text(&t.title, title, style);
+    }
+    if !t.artist.is_empty() {
+        ui.text(&t.artist, artist, 11.5, 400, ui.c.dim);
+    }
+}
+
+/// Inline controls use the same Windows session and verified Spotify heart as
+/// the app preview. The cover and live waveform stay in their original places.
+fn playback(ui: &mut Ui, area: Rect, player: &smooth_platform::media::Player, t: &smooth_platform::media::Track) {
+    use smooth_platform::media::{Button, Cmd};
+    use smooth_platform::spotify::Song;
+    let spotify = Song::is_desktop(t);
+    let step = (area.w / 3.0).min(46.0);
+    let mut row = area.center(step * 3.0, 32.0);
+    let middle = if player.playing { (Button::Pause, g::PAUSE, tr("Pause")) } else { (Button::Play, g::PLAY, tr("Play")) };
+    for (enabled, (button, glyph, label)) in [(player.can_prev, (Button::Previous, g::PREV, tr("Previous"))), (player.can_play_pause, middle), (player.can_next, (Button::Next, g::NEXT, tr("Next")))] {
+        if spotify && button == Button::Previous {
+            continue;
+        }
+        let r = row.cut_left(step).center(step.min(34.0), 32.0);
+        let size = if matches!(button, Button::Play | Button::Pause) { 16.0 } else { 14.0 };
+        ui.p.icon(glyph, r, size, if enabled { ui.c.text } else { ui.c.faint });
+        if !enabled {
+            continue;
+        }
+        // Release compares the label too. A skip or player switch during a
+        // press must not send the click to the song that replaced it.
+        let name = format!("{label} · {} · {}", t.title, t.artist);
+        let s = ui.spot(r, &name, 16.0, Act::Media(Cmd::Preview(player.key, button)));
+        s.tip = Some(label.into());
+    }
+    if spotify {
+        let r = row.center(step.min(34.0), 32.0);
+        if let Some(song) = Song::from_track(t) {
+            super::home::like_button(ui, r, song, true);
+        } else {
+            // Keep the layout still while Spotify fills in the new track's artist.
+            ui.p.icon(g::HEART, r, 17.0, ui.c.faint);
+        }
+    }
+}
+
+fn pill(f: &mut Flow, st: &State, monitor: isize) {
     let c = f.c;
-    match st.pill() {
+    match st.pill_on(monitor) {
         Pill::Idle => idle(f, st),
         Pill::Agents => {
             let list = st.busy_agents();
@@ -959,6 +1029,8 @@ fn pill(f: &mut Flow, st: &State) {
         }
         Pill::Media => {
             let Some(t) = &st.track else { return };
+            const WAVE_WIDTH: f32 = 26.0;
+            const END_PAD: f32 = 16.0;
             f.gap(8.0);
             f.add(30.0, |ui, r| {
                 let r = r.center(30.0, 30.0);
@@ -967,26 +1039,19 @@ fn pill(f: &mut Flow, st: &State) {
                     None => ui.picture(&IconRef::App(t.app.clone()), r),
                 }
             });
-            f.gap(10.0);
-            let w = f.sh.measure(&t.title, 13.0, 600, None).0.max(f.sh.measure(&t.artist, 11.5, 400, None).0).ceil() + 2.0;
-            let shown = w.clamp(60.0, 210.0);
-            f.add(shown, |ui, r| {
-                let full = ui.p.measure(&t.title, 13.0, 600);
-                let (title, artist) = two_lines(r);
-                let title = if t.artist.is_empty() { r } else { title };
-                let style = Ui::style(13.0, 600, c.text, Align::Left);
-                if full > r.w && st.cfg.look.marquee && st.look.animations {
-                    ui.out.marquee = Some((title, t.title.clone(), style));
-                } else {
-                    ui.p.text(&t.title, title, style);
-                }
-                if !t.artist.is_empty() {
-                    ui.text(&t.artist, artist, 11.5, 400, c.dim);
-                }
-            });
-            f.gap(14.0);
-            f.add(26.0, |ui, r| ui.out.wave = Some((r.center(26.0, 20.0), music_color(st))));
-            f.gap(16.0);
+            f.gap(2.0);
+            let hover = st.controls_on(monitor);
+            let width = if let Some(hover) = hover {
+                hover.width - f.x - WAVE_WIDTH - END_PAD
+            } else {
+                let w = f.sh.measure(&t.title, 13.0, 600, None).0.max(f.sh.measure(&t.artist, 11.5, 400, None).0).ceil() + 2.0;
+                // The same footprint for the song and all three buttons.
+                let min = if st.cfg.home.media && smooth_platform::spotify::Song::is_desktop(t) { 94.0 } else { 62.0 };
+                w.clamp(min, 210.0) + 22.0
+            };
+            f.add(width, |ui, r| ui.out.music = Some((r, hover.is_some())));
+            f.add(WAVE_WIDTH, |ui, r| ui.out.wave = Some((r.center(WAVE_WIDTH, 20.0), music_color(st))));
+            f.gap(END_PAD);
         }
         Pill::Timer => {
             let Some(t) = &st.timer else { return };
@@ -1340,7 +1405,7 @@ mod tests {
         for &style in MinimalStyle::ALL {
             st.cfg.bar.minimal_style = style;
             assert_eq!(size(&st, &sh, ctx, Island::Pill), (64.0, H));
-            assert!(matches!(whole(&st, Island::Pill), Some((_, Act::Toggle(What::Home)))));
+            assert!(matches!(whole(&st, Island::Pill, ctx.monitor), Some((_, Act::Toggle(What::Home)))));
             assert_eq!(animated_idle(&st), style == MinimalStyle::Animated);
         }
         st.cfg.bar.minimal_style = MinimalStyle::Animated;
@@ -1551,7 +1616,7 @@ mod tests {
         use super::*;
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let st = State::new(Default::default(), look);
-        assert!(matches!(whole(&st, Island::ShowDesktop), Some((_, Act::ShowDesktop))));
+        assert!(matches!(whole(&st, Island::ShowDesktop, 0), Some((_, Act::ShowDesktop))));
     }
 
     #[test]

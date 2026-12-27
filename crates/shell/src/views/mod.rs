@@ -75,7 +75,7 @@ pub fn topics(w: &What) -> u32 {
     use smooth_core::config::Island as I;
     use topic::*;
     match w {
-        What::Island(I::Pill) => PILL | MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | SOUND | LISTS | WEATHER,
+        What::Island(I::Pill) => PILL | MEDIA | PLAYERS | TIMER | NOTES | ICONS | AGENDA | CLOCK | SOUND | LISTS | WEATHER,
         What::Island(I::Status) => CLOCK | NET | SOUND | POWER | WEATHER | PRIVACY | APPS,
         What::Island(I::Privacy) => PRIVACY | SOUND | TRAY | ICONS | APPS,
         What::Island(I::Tray) => TRAY | ICONS,
@@ -133,12 +133,13 @@ pub fn change(old: &Key, new: &Key) -> Change {
     }
 }
 
-pub fn key(st: &State, w: &What) -> Key {
+pub fn key(st: &State, w: &What, monitor: isize) -> Key {
     use smooth_core::config::Island as I;
     let (shell, content) = match w {
         What::Island(I::Pill) => (
-            match st.pill() {
-                Pill::Media => format!("m{}", st.track.as_ref().map_or("", |t| t.title.as_str())),
+            match st.pill_on(monitor) {
+                // Track changes have their own transition inside the pill.
+                Pill::Media => format!("music:{}", st.track.as_ref().map_or("", |t| t.app.as_str())),
                 Pill::Shot => format!("s{}", st.shot.map_or(0, |s| s.id)),
                 Pill::Toast => st.toast.as_ref().map_or(String::new(), |t| format!("t{}{}", t.note.id, t.note.title)),
                 p => format!("{p:?}"),
@@ -201,6 +202,14 @@ pub fn radius(w: &What, h: f32) -> f32 {
 }
 
 pub fn draw(ui: &mut Ui, w: &What) {
+    base(ui, w);
+    if let Some((r, controls)) = ui.out.music {
+        bar::music(ui, r, controls);
+    }
+}
+
+/// The live surface paints the music strip separately for compositor fades.
+pub fn base(ui: &mut Ui, w: &What) {
     match w {
         What::Island(i) => bar::draw(ui, *i),
         What::Home => home::draw(ui),
@@ -245,6 +254,7 @@ mod tests {
     use super::*;
     #[test]
     fn only_the_list_changes_under_the_same_chrome() {
+        let key = |st: &State, w: &What| super::key(st, w, 0);
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
         let home = key(&st, &What::Home);

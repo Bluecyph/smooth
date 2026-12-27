@@ -335,6 +335,7 @@ impl App {
         let pill = |h| matches!(h, Some((_, Slot::Bar(Island::Pill), _)));
         if pill(was) || pill(hit) {
             self.sync_idle_twinkle();
+            self.sync_music_hover();
         }
         if hit == was {
             if let (true, Some((x, _))) = (over_apps, at) {
@@ -517,7 +518,9 @@ impl App {
                 Grab::Text(*f, slot)
             }
             _ => {
-                if button == Button::Left && matches!(slot, Slot::Bar(_)) {
+                // Give transport buttons local press feedback without bouncing the glass.
+                let transport = slot == Slot::Bar(Island::Pill) && matches!(spot.act, Act::Media(_) | Act::Like(_) | Act::None);
+                if button == Button::Left && matches!(slot, Slot::Bar(_)) && !transport {
                     self.squeeze(n, slot, true);
                 }
                 self.feel(n, slot, place, Some((x, y)));
@@ -598,11 +601,14 @@ impl App {
                 self.squeeze(n, slot, false);
                 self.feel(n, slot, place, None);
                 let hit = self.screens[n].hit(&self.st, x, y);
-                let Some((spot, from)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
+                let released = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r));
                 // The page may have changed in the meantime; then this is a different button.
-                if hit != Some((slot, Some(place))) || spot.label != label {
+                let Some((spot, from)) = released.filter(|(s, _)| hit == Some((slot, Some(place))) && s.label == label) else {
+                    if slot == Slot::Bar(Island::Pill) {
+                        self.point(n, Some((x, y)));
+                    }
                     return;
-                }
+                };
                 let at = At { monitor, slot, from, x, y };
                 match button {
                     Button::Left => self.act(spot.act, at),

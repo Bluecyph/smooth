@@ -41,6 +41,8 @@ pub enum Tick {
     Stats,
     /// Something the pill shows has run out.
     Pill,
+    /// One-shot dwell for the song controls on the pointed display.
+    MusicHover,
     Windows,
     /// Is anything covering a screen?
     Look,
@@ -576,6 +578,7 @@ impl App {
             self.at(Tick::Pill, t);
         }
         self.sync_idle_twinkle();
+        self.sync_music_hover();
         let dance = self.visible && (!self.game || self.st.cfg.games.music_animation) && playing && !self.motion.reduced && self.screens.iter().any(|s| s.has_wave());
         let player = self.st.track.as_ref().filter(|_| dance).map(|t| t.app.clone());
         if player != self.listening {
@@ -626,6 +629,16 @@ impl App {
                     },
                 };
                 let _ = self.to.stats.send(ask);
+            }
+            Tick::MusicHover => {
+                let target = self.music_target();
+                if target != self.st.media_hover {
+                    self.st.media_hover = target;
+                    if target.is_some() {
+                        self.check_spotify();
+                    }
+                    self.dirty |= topic::PILL;
+                }
             }
             Tick::Pill => {
                 let now = Instant::now();
@@ -780,6 +793,50 @@ impl App {
         }
     }
 
+    fn music_target(&self) -> Option<MediaHover> {
+        use crate::input::Grab;
+        let (win, Slot::Bar(Island::Pill), _) = self.hover? else { return None };
+        if !self.visible || self.file_drag.is_some() || self.shown.menu.is_some() || self.shown.held.is_some() {
+            return None;
+        }
+        // Never move a target between button down and button up.
+        if !matches!(self.grab, Grab::None) {
+            return match self.grab {
+                Grab::Press { win: pressed, slot: Slot::Bar(Island::Pill), .. } if pressed == win => self.st.media_hover,
+                _ => None,
+            };
+        }
+        let screen = self.screens.iter().find(|s| s.input == win)?;
+        let monitor = screen.m.id;
+        let pill = screen.surface(Slot::Bar(Island::Pill))?;
+        if !screen.side.shows(Island::Pill)
+            || pill.rect.w <= crate::views::bar::COMPACT + 1.0
+            || !over_pill(win, &pill.what, pill.rect, self.hover, self.pointer)
+            || self.st.pill_on(monitor) != Pill::Media
+        {
+            return None;
+        }
+        Some(MediaHover { monitor, player: self.st.pill_player()?.key, width: pill.rect.w })
+    }
+
+    pub fn sync_music_hover(&mut self) {
+        let target = self.music_target();
+        if target == self.st.media_hover {
+            self.cancel(Tick::MusicHover);
+        } else {
+            // Keep fast clicks opening Home. A brief slip over the rim and
+            // back should not start two fades or repeat the Spotify check.
+            let delay = if target.is_some() {
+                140
+            } else if !self.motion.reduced && self.file_drag.is_none() && self.shown.menu.is_none() && matches!(self.grab, crate::input::Grab::None) {
+                75
+            } else {
+                0
+            };
+            self.after(Tick::MusicHover, delay);
+        }
+    }
+
     /// Mouse motion need not invalidate the bar. Reconcile the animation both on
     /// pointer events and after the page or its visibility changes.
     pub fn sync_idle_twinkle(&mut self) {
@@ -787,7 +844,7 @@ impl App {
         let period = if allowed && crate::views::bar::animated_idle(&self.st) { self.motion.twinkle() } else { Duration::ZERO };
         for s in &mut self.screens {
             if let Some((_, pill)) = s.bar.iter_mut().find(|(i, _)| *i == Island::Pill) {
-                let over = s.side.shows(Island::Pill) && over_idle_icon(s.input, &pill.what, pill.rect, self.hover, self.pointer);
+                let over = s.side.shows(Island::Pill) && over_pill(s.input, &pill.what, pill.rect, self.hover, self.pointer);
                 let _ = pill.page.twinkle(if over { period } else { Duration::ZERO });
             }
         }
@@ -1047,7 +1104,7 @@ impl App {
                 st.track = t;
                 if changed {
                     st.like = Default::default();
-                    if self.panel() == Some(&What::Home) {
+                    if self.panel() == Some(&What::Home) || self.st.media_hover.is_some() {
                         self.check_spotify();
                     }
                 }
@@ -1431,6 +1488,8 @@ impl App {
         let settings = self.shown.settings.take();
         let scroll = settings.as_ref().and_then(|p| self.screen(p.monitor)?.surface(Slot::Settings)).map_or(self.shown.settings_scroll, |s| s.scroll_offset());
         self.timers.retain(|(t, _)| !matches!(t, Tick::Reveal(_)));
+        self.st.media_hover = None;
+        self.cancel(Tick::MusicHover);
         self.revealed = None;
         (self.shown, self.hover, self.pointer, self.focus, self.switch_cursor) = (Shown::default(), None, None, None, None);
         self.shown.settings = settings;
@@ -2695,7 +2754,7 @@ mod tests {
 
 /// The extended screen-edge target is useful for clicking, but a hover
 /// effect should only run inside the visible pill on the pointed display.
-fn over_idle_icon(input: isize, what: &What, r: Rect, hover: Option<(isize, Slot, Option<Place>)>, pointer: Option<(isize, f32, f32)>) -> bool {
+fn over_pill(input: isize, what: &What, r: Rect, hover: Option<(isize, Slot, Option<Place>)>, pointer: Option<(isize, f32, f32)>) -> bool {
     matches!(what, What::Island(Island::Pill)) && matches!(hover, Some((win, Slot::Bar(Island::Pill), _)) if win == input) && pointer.is_some_and(|(win, x, y)| win == input && r.contains(x, y))
 }
 
@@ -2704,18 +2763,18 @@ mod custom_tests {
     use super::{game_still_visible, game_target, keys::Key, Config, Shortcuts};
 
     #[test]
-    fn only_the_pill_under_the_pointer_can_twinkle() {
-        use super::{over_idle_icon, rect, Island, Slot, What};
+    fn hover_effects_require_the_visible_pill_under_the_pointer() {
+        use super::{over_pill, rect, Island, Slot, What};
         let pill = What::Island(Island::Pill);
         let r = rect(100.0, 200.0, 64.0, 40.0);
         let hit = Some((1, Slot::Bar(Island::Pill), None));
         let pointer = Some((1, r.cx(), r.cy()));
-        assert!(over_idle_icon(1, &pill, r, hit, pointer));
-        assert!(!over_idle_icon(2, &pill, r, hit, pointer));
-        assert!(!over_idle_icon(1, &pill, r, hit, Some((1, r.cx(), r.bottom() + 4.0))));
-        assert!(!over_idle_icon(1, &pill, r, Some((1, Slot::Menu, None)), pointer));
-        assert!(!over_idle_icon(1, &What::Home, r, hit, pointer));
-        assert!(!over_idle_icon(1, &pill, r, None, None));
+        assert!(over_pill(1, &pill, r, hit, pointer));
+        assert!(!over_pill(2, &pill, r, hit, pointer));
+        assert!(!over_pill(1, &pill, r, hit, Some((1, r.cx(), r.bottom() + 4.0))));
+        assert!(!over_pill(1, &pill, r, Some((1, Slot::Menu, None)), pointer));
+        assert!(!over_pill(1, &What::Home, r, hit, pointer));
+        assert!(!over_pill(1, &pill, r, None, None));
     }
 
     #[test]
