@@ -61,6 +61,14 @@ impl App {
                 }
             }
             Act::Close => self.close(true),
+            Act::Shortcut(shortcut) => {
+                if !self.run.hands_off {
+                    self.close(false);
+                    if !shortcut.send() {
+                        self.say(tr("That did not work"), tr("Release any modifier keys and try again"));
+                    }
+                }
+            }
 
             Act::App(id) => self.app(&id, at.monitor),
             Act::Windows(id) => self.open(What::Windows(id), Some(at.monitor), Some(at.from)),
