@@ -290,6 +290,9 @@ Animation effects are switched off in Windows, so everything appears at once her
 Place on the screen = Position à l'écran
 Bottom = Bas
 Top = Haut
+Centre = Centrer
+Whole bar = Barre entière
+Drag an island across the apps to change sides. = Faites glisser un îlot de l’autre côté des apps.
 On every screen = Sur tous les écrans
 Open apps = Applications ouvertes
 On the bar of each screen = Sur la barre de chaque écran

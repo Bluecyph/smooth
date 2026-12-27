@@ -293,6 +293,9 @@ Animation effects are switched off in Windows, so everything appears at once her
 Place on the screen = Vị trí trên màn hình
 Bottom = Dưới cùng
 Top = Trên cùng
+Centre = Căn giữa
+Whole bar = Cả thanh
+Drag an island across the apps to change sides. = Kéo tiện ích qua các ứng dụng để chuyển sang phía bên kia.
 On every screen = Trên mọi màn hình
 Open apps = Ứng dụng đang mở
 On the bar of each screen = Trên thanh của mỗi màn hình

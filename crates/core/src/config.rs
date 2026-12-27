@@ -185,6 +185,8 @@ pub struct Look {
 pub struct Bar {
     pub edge: Edge,
     pub order: Vec<Island>,
+    /// Keep the app group at the screen midpoint as islands change width.
+    pub center_apps: bool,
     pub all_screens: bool,
     /// Only with a bar on every screen.
     pub apps_on: AppsOn,
@@ -340,7 +342,8 @@ impl Default for Bar {
         use Island::*;
         Self {
             edge: Edge::Bottom,
-            order: vec![Disk, Memory, Cpu, Status, Pill, Apps, Ai],
+            order: vec![Disk, Memory, Cpu, Pill, Apps, Status, Ai],
+            center_apps: true,
             all_screens: true,
             apps_on: AppsOn::Everywhere,
             floating_panels: false,
@@ -501,6 +504,19 @@ mod tests {
         assert!(!c.bar.order.contains(&Island::ShowDesktop));
         c.bar.order.push(Island::ShowDesktop);
         assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
+    }
+
+    #[test]
+    fn drag_order_across_apps_survives_a_restart() {
+        use Island::*;
+        let mut c = Config::parse("[bar]\norder = ['pill','apps','status','ai','network']");
+        assert_eq!(c.bar.order, [Pill, Apps, Status, Ai, Network]);
+        assert!(c.bar.center_apps);
+        c.bar.order = vec![ShowDesktop, Status, Apps, Pill, Network, Ai];
+        for centered in [true, false] {
+            c.bar.center_apps = centered;
+            assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
+        }
     }
 
     #[test]

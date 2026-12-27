@@ -38,14 +38,17 @@ pub enum Grab {
     Text(Field, Slot),
     /// An app being moved along the bar.
     App(String, isize),
-    Island(Island),
+    /// A press on bare glass can start a drag, but never a click.
+    Rim(Island, f32),
+    /// Island and the distance from its centre to the point grabbed.
+    Island(Island, f32),
     /// A window hanging on the pointer by its picture.
     Window,
 }
 
 /// Pointer travel that turns a click into a drag.
 const APP_DRAG: f32 = 5.0;
-const ISLAND_DRAG: f32 = 9.0;
+const ISLAND_DRAG: f32 = 6.0;
 const TAKE_DRAG: f32 = 6.0;
 /// A click on a preview may be a hurried one.
 const WINDOW_DRAG: f32 = 14.0;
@@ -138,14 +141,8 @@ impl App {
                         self.grab = Grab::App(key, h);
                         self.drag_app(n, x);
                     }
-                    (Slot::Bar(i), None) if far > ISLAND_DRAG && *i != Island::Pill && self.shown.panel.is_none() => {
-                        let i = *i;
-                        let place = *place;
-                        self.hide_tip();
-                        self.squeeze(n, Slot::Bar(i), false);
-                        self.feel(n, Slot::Bar(i), place, None);
-                        self.grab = Grab::Island(i);
-                        self.drag_island(n, i, x);
+                    (Slot::Bar(i), None) if (x - px).abs() > ISLAND_DRAG && self.can_drag_island(n, *i) => {
+                        self.begin_island(n, *i, Some(*place), *px, x);
                     }
                     (Slot::Pop, None) if far > WINDOW_DRAG && matches!(self.panel(), Some(What::Windows(_))) => {
                         let (place, px, py) = (*place, *px, *py);
@@ -172,10 +169,12 @@ impl App {
                 self.place_caret(n, slot, f, x, true);
             }
             Grab::App(..) => self.drag_app(n, x),
-            Grab::Island(i) => {
-                let i = *i;
-                self.drag_island(n, i, x);
+            Grab::Rim(i, px) => {
+                if (x - px).abs() > ISLAND_DRAG && self.can_drag_island(n, *i) {
+                    self.begin_island(n, *i, None, *px, x);
+                }
             }
+            Grab::Island(i, grip) => self.drag_island(n, *i, *grip, x),
             Grab::Window => {}
         }
     }
@@ -238,9 +237,6 @@ impl App {
         if let Some((w, slot, _)) = was.filter(|w| hit.is_none_or(|h| (h.0, h.1) != (w.0, w.1))) {
             if let Some(k) = self.index(w) {
                 let _ = self.screens[k].with(&self.st, self.motion, slot, |cx, s| s.page.hover(cx, None));
-                if let Slot::Bar(i) = slot {
-                    self.screens[k].lift(&self.st, i, false, self.motion);
-                }
                 if slot == Slot::Bar(Island::Apps) {
                     self.screens[k].magnify(None, self.motion);
                 }
@@ -248,9 +244,6 @@ impl App {
         }
         if let Some((_, slot, place)) = hit {
             let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.hover(cx, place));
-            if let (Slot::Bar(i), true) = (slot, was.is_none_or(|w| (w.0, w.1) != (win, slot))) {
-                self.screens[n].lift(&self.st, i, true, self.motion);
-            }
             if over_apps && !matches!(was, Some((w, Slot::Bar(Island::Apps), _)) if w == win) {
                 self.screens[n].magnify(at.map(|a| a.0), self.motion);
             }
@@ -355,6 +348,13 @@ impl App {
         }
         let Some((slot, place)) = hit else { return };
         let Some((spot, r)) = place.and_then(|p| self.screens[n].spot(slot, p)).map(|(s, r)| (s.clone(), r)) else {
+            if let (Slot::Bar(i), Button::Left) = (slot, button) {
+                if self.can_drag_island(n, i) {
+                    win::capture(Some(h));
+                    self.grab = Grab::Rim(i, x);
+                    return;
+                }
+            }
             // On an empty part of the bar the right button still means the bar's menu.
             if self.is_island(n, slot) && button == Button::Right {
                 self.open_menu(What::Menu(Menu::Bar), self.screens[n].m.id, x, y);
@@ -423,6 +423,11 @@ impl App {
 
     fn release(&mut self, h: isize, button: Button, sx: i32, sy: i32) {
         let Some(n) = self.index(h) else { return };
+        // A fast drag can arrive as a press and release with no intervening move.
+        let finish_drag = matches!(self.grab, Grab::Rim(..) | Grab::Island(..) | Grab::Press { slot: Slot::Bar(_), button: Button::Left, drag: None, take: None, .. });
+        if button == Button::Left && finish_drag {
+            self.moved(h, sx, sy);
+        }
         if matches!(self.grab, Grab::Window) {
             self.moved(h, sx, sy);
         }
@@ -511,7 +516,7 @@ impl App {
                 self.shown.cargo = None;
                 self.dirty |= topic::VIEW;
             }
-            Grab::Text(..) => {}
+            Grab::Text(..) | Grab::Rim(..) => {}
         }
     }
 
@@ -589,17 +594,30 @@ impl App {
             self.set(|c| c.bar.pins = Some(pins));
         }
     }
-    fn drag_island(&mut self, n: usize, i: Island, x: f32) {
-        self.shown.held = Some((i, x));
+    fn can_drag_island(&self, n: usize, i: Island) -> bool {
+        (!self.st.cfg.bar.center_apps || i != Island::Apps) && (self.shown.panel.is_none() || self.soft) && self.is_island(n, Slot::Bar(i))
+    }
+    fn begin_island(&mut self, n: usize, i: Island, place: Option<Place>, px: f32, x: f32) {
+        let Some(r) = self.screens[n].island(i) else { return };
+        let grip = px - r.cx();
+        self.hide_tip();
+        if self.soft {
+            self.close(false);
+        }
+        if let Some(p) = place {
+            self.squeeze(n, Slot::Bar(i), false);
+            self.feel(n, Slot::Bar(i), p, None);
+        }
+        self.grab = Grab::Island(i, grip);
+        self.drag_island(n, i, grip, x);
+    }
+    fn drag_island(&mut self, n: usize, i: Island, grip: f32, x: f32) {
+        let screen = &self.screens[n];
+        self.shown.held = Some((screen.m.id, i, x - grip));
         self.dirty |= topic::VIEW;
-        // The first island to the right of the pointer comes after it.
-        let next = self.screens[n].bar.iter().filter(|b| b.0 != i && b.1.rect.cx() > x).min_by(|a, b| a.1.rect.x.total_cmp(&b.1.rect.x)).map(|b| b.0);
-        let mut order = self.st.cfg.bar.order.clone();
-        order.retain(|o| *o != i);
-        let at = next.and_then(|k| order.iter().position(|o| *o == k)).unwrap_or(order.len());
-        order.insert(at, i);
-        if order != self.st.cfg.bar.order {
-            self.set(|c| c.bar.order = order);
+        let centres = screen.bar.iter().map(|(kind, s)| (*kind, s.rect.cx()));
+        if let Some((from, to)) = island_move(&self.st.cfg.bar.order, centres, i, x) {
+            self.set(|c| move_item(&mut c.bar.order, from, to));
         }
     }
 
@@ -1289,6 +1307,23 @@ impl App {
     }
 }
 
+/// A move is relative to the last visible neighbour crossed. Merely starting
+/// a drag must not reorder a hidden tray or optional island. The apps row is a
+/// single neighbour, so crossing its midpoint switches sides in either mode.
+fn island_move(order: &[Island], centres: impl Iterator<Item = (Island, f32)>, item: Island, x: f32) -> Option<(usize, usize)> {
+    let from = order.iter().position(|i| *i == item)?;
+    let mut to = from;
+    for (kind, center) in centres {
+        let Some(at) = order.iter().position(|i| *i == kind) else { continue };
+        if at < from && x < center {
+            to = to.min(at);
+        } else if at > from && x > center {
+            to = to.max(at);
+        }
+    }
+    (from != to).then_some((from, to))
+}
+
 fn first_tray<'a>(mut spots: impl Iterator<Item = (Place, &'a Act)>) -> Option<Place> {
     spots.find_map(|(p, a)| matches!(a, Act::Tray(_)).then_some(p))
 }
@@ -1325,6 +1360,39 @@ fn pointer_moved(origin: &mut Option<(i32, i32)>, at: (i32, i32)) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drag_crosses_the_apps_row_without_disturbing_hidden_neighbours() {
+        use Island::*;
+        let mut order = vec![Memory, Pill, Apps, Status, Network, Tray, ShowDesktop];
+        let centres = [(Memory, 70.0), (Pill, 140.0), (Apps, 540.0), (Status, 975.0), (ShowDesktop, 1080.0)];
+        assert_eq!(island_move(&order, centres.into_iter(), Status, 940.0), None);
+        assert_eq!(island_move(&order, centres.into_iter(), Pill, 539.0), None);
+        let (from, to) = island_move(&order, centres.into_iter(), Pill, 541.0).unwrap();
+        move_item(&mut order, from, to);
+        assert_eq!(order, [Memory, Apps, Pill, Status, Network, Tray, ShowDesktop]);
+        let moved = [(Memory, 70.0), (Apps, 540.0), (Pill, 900.0), (Status, 975.0), (ShowDesktop, 1080.0)];
+        let (from, to) = island_move(&order, moved.into_iter(), ShowDesktop, 539.0).unwrap();
+        move_item(&mut order, from, to);
+        assert_eq!(order, [Memory, ShowDesktop, Apps, Pill, Status, Network, Tray]);
+    }
+
+    #[test]
+    fn default_pills_can_move_across_apps_in_both_layouts() {
+        use Island::*;
+        for center_apps in [true, false] {
+            let mut cfg = smooth_core::config::Config::default();
+            cfg.bar.center_apps = center_apps;
+            let centers = [(Disk, 50.0), (Memory, 120.0), (Cpu, 185.0), (Pill, 260.0), (Apps, 600.0), (Status, 960.0), (Ai, 1050.0)];
+            let (from, to) = island_move(&cfg.bar.order, centers.into_iter(), Cpu, 650.0).unwrap();
+            move_item(&mut cfg.bar.order, from, to);
+            cfg.repair();
+            assert_eq!(cfg.bar.order, [Disk, Memory, Pill, Apps, Cpu, Status, Ai]);
+            let (from, to) = island_move(&cfg.bar.order, centers.into_iter(), Status, 175.0).unwrap();
+            move_item(&mut cfg.bar.order, from, to);
+            assert_eq!(cfg.bar.order, [Disk, Memory, Status, Pill, Apps, Cpu, Ai]);
+        }
+    }
 
     #[test]
     fn win_b_skips_controls_and_hidden_icons() {

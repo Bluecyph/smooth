@@ -290,6 +290,9 @@ Animation effects are switched off in Windows, so everything appears at once her
 Place on the screen = Hely a képernyőn
 Bottom = Alul
 Top = Felül
+Centre = Középre igazítás
+Whole bar = Teljes sáv
+Drag an island across the apps to change sides. = Húzd át a szigetet az alkalmazások fölött a másik oldalra.
 On every screen = Minden képernyőn
 Open apps = Nyitott alkalmazások
 On the bar of each screen = Minden képernyő sávján

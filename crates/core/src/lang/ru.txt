@@ -289,6 +289,9 @@ Animation effects are switched off in Windows, so everything appears at once her
 Place on the screen = Положение на экране
 Bottom = Снизу
 Top = Сверху
+Centre = По центру
+Whole bar = Вся панель
+Drag an island across the apps to change sides. = Чтобы переместить островок на другую сторону, перетащите его через значки приложений.
 On every screen = На каждом экране
 Open apps = Открытые приложения
 On the bar of each screen = На панели каждого экрана

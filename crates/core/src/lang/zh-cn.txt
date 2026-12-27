@@ -292,6 +292,9 @@ Animation effects are switched off in Windows, so everything appears at once her
 Place on the screen = 屏幕位置
 Bottom = 底部
 Top = 顶部
+Centre = 居中对象
+Whole bar = 整个任务栏
+Drag an island across the apps to change sides. = 将组件拖到应用栏的另一侧即可切换左右位置。
 On every screen = 在所有显示器上显示
 Open apps = 已打开的应用
 On the bar of each screen = 在各屏幕的栏上显示

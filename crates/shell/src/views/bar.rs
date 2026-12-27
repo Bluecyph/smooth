@@ -11,6 +11,7 @@ use smooth_core::feeds::Sky;
 use smooth_core::i18n::{plural, span, tr, weekday_short};
 use smooth_core::{rect, Rect};
 
+pub const COMPACT_BUTTON: f32 = 44.0;
 pub const H: f32 = 40.0;
 pub const PILL_H: f32 = 46.0;
 pub const SLOT: f32 = 42.0;
@@ -81,6 +82,18 @@ pub fn draw(ui: &mut Ui, i: Island) {
             Island::ShowDesktop => Some(s.label.clone()),
             _ => None,
         };
+    }
+    let a = ui.p.area();
+    if a.w <= COMPACT_BUTTON + 1.0 {
+        match i {
+            Island::Pill => return ui.p.icon(g::BELL, a, 18.0, c.accent),
+            Island::Status => {
+                ui.p.icon(net_glyph(st), a, 17.0, c.text);
+                ui.spot(a, tr("Quick settings"), a.h / 2.0, Act::Toggle(What::Quick(Quick::Main))).alt = Act::Open(What::Menu(Menu::Bar));
+                return;
+            }
+            _ => {}
+        }
     }
     island(&mut Flow { ui: Some(ui), sh, c, x: 0.0, h }, st, ctx, i);
 }
