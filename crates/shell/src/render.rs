@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use windows::core::Result;
 use windows::Win32::System::WinRT::*;
 
-/// `what out.png [light] [en|pl|ru|…] [scale=1.5] [wall=picture.jpg] [accent=#rrggbb]`
+/// `what out.png [light] [en|pl|ru|…] [full] [scale=1.5] [wall=picture.jpg] [accent=#rrggbb]`
 /// With an accent the picture is used as it is, so that several views can be put back into one scene.
 pub fn run(args: &[String]) -> Result<()> {
     unsafe {
@@ -40,6 +40,46 @@ pub fn run(args: &[String]) -> Result<()> {
         gfx.shared.set_locale(smooth_core::i18n::tag());
         let scale: f32 = val("scale").and_then(|s| s.parse().ok()).unwrap_or(1.0);
         let mut st = demo(!has("light"), val("wall"), val("accent").and_then(Color::parse));
+        if let Some(border) = val("border") {
+            use smooth_core::config::{BorderStrength, PillBorder};
+            st.cfg.bar.pill_border = match border {
+                "off" => PillBorder::Off,
+                "gleam" => PillBorder::Gleam,
+                "pearl" => PillBorder::Pearl,
+                "accent" => PillBorder::Accent,
+                _ => PillBorder::Classic,
+            };
+            st.cfg.bar.border_strength = match val("intensity") {
+                Some("subtle") => BorderStrength::Subtle,
+                Some("bright") => BorderStrength::Bright,
+                _ => BorderStrength::Normal,
+            };
+        }
+        if let Some(style) = val("minimal") {
+            use smooth_core::config::{IdleDisplay, MinimalStyle};
+            st.cfg.bar.idle_display = IdleDisplay::Minimal;
+            st.cfg.bar.minimal_style = match style {
+                "line" => MinimalStyle::Line,
+                _ => MinimalStyle::Animated,
+            };
+        }
+        if let Some(style) = val("indicator") {
+            use smooth_core::config::AppIndicator;
+            st.cfg.bar.app_indicator = match style {
+                "dots" => AppIndicator::Dots,
+                "glow" => AppIndicator::Glow,
+                "tile" => AppIndicator::Tile,
+                _ => AppIndicator::default(),
+            };
+        }
+        if let Some(color) = val("glow") {
+            use smooth_core::config::GlowColor;
+            st.cfg.bar.glow_color = match color {
+                "inverted" => GlowColor::Inverted,
+                "icon" => GlowColor::Icon,
+                _ => GlowColor::BarAccent,
+            };
+        }
         let name = args.first().map_or("bar", |s| s.as_str());
         if name == "layers" {
             let dir = std::path::PathBuf::from(args.get(1).map_or(".", |s| s.as_str()));
@@ -65,10 +105,11 @@ pub fn run(args: &[String]) -> Result<()> {
             std::process::exit(2);
         };
         let out = args.get(1).cloned().unwrap_or("out.png".into());
-        // The first pass finds out which pictures are needed.
+        // The first pass also measures the scrollable body for full settings previews.
+        let mut extra = 0.0;
         for _ in 0..2 {
             gfx.shared.cut();
-            let (w, h, px) = paint(&gfx, &st, &list, scale)?;
+            let (w, h, px) = paint(&gfx, &st, &list, scale, has("full").then_some(&mut extra))?;
             let wanted: Vec<String> = st.wanted.borrow_mut().drain().collect();
             for k in wanted {
                 let i = crate::icons::load(&k, None).map(|p| Bitmap::new(p.w, p.h, p.bgra));
@@ -88,6 +129,19 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
     let island = |s: &str| Island::ALL.iter().copied().find(|i| format!("{i:?}").to_lowercase() == s);
     Some(vec![match name {
         "bar" => return Some(vec![]),
+        "bar-idle" | "bar-date" | "bar-minimal" | "bar-offline" | "pill-minimal" => {
+            st.track = None;
+            st.code = None;
+            st.events.clear();
+            st.agents = None;
+            match name {
+                "bar-date" => st.cfg.bar.idle_display = smooth_core::config::IdleDisplay::Date,
+                "bar-minimal" | "pill-minimal" => st.cfg.bar.idle_display = smooth_core::config::IdleDisplay::Minimal,
+                "bar-offline" => st.weather = None,
+                _ => {}
+            }
+            return Some(if name == "pill-minimal" { vec![What::Island(Island::Pill)] } else { vec![] });
+        }
         "home" => What::Home,
         "spotify" | "spotify-saved" | "spotify-warning" => {
             st.track.as_mut()?.app = "Spotify.exe".into();
@@ -226,12 +280,13 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         _ => match name.split_once('-') {
             Some(("settings", p)) => What::Settings(page(p)?),
             Some(("widget", i)) => What::Widget(island(i)?),
-            Some(("pill", mode)) => {
+            Some(("pill", mode)) | Some(("bar", mode @ "toast")) => {
                 if mode != "music" {
                     st.track = None;
                 }
                 let soon = Instant::now() + Duration::from_secs(60);
                 match mode {
+                    "idle" => st.events.clear(),
                     "toast" => st.toast = st.notes.first().map(|n| Toast { note: n.clone(), until: soon, to: To::Sender }),
                     "agent" => st.agents = Some(vec![agent("Dark theme for the settings", Phase::Question)]),
                     "agents" => st.agents = Some(vec![agent("Dark theme for the settings", Phase::Working), agent("Release notes", Phase::Working)]),
@@ -246,6 +301,9 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                 }
                 if mode == "next" {
                     st.events[0].start = st.now + 720;
+                }
+                if name == "bar-toast" {
+                    return Some(vec![]);
                 }
                 What::Island(Island::Pill)
             }
@@ -362,11 +420,17 @@ fn layers(gfx: &Rc<Gfx>, demo: impl Fn() -> State, mut icons: std::collections::
             }
             let mut sprites = vec![];
             for (i, s) in out.sprites.iter().enumerate() {
-                let (w, h) = ((s.r.w * scale * 1.5).ceil() as u32, (s.r.h * scale * 1.5).ceil() as u32);
-                let bgra = gfx.offscreen(w, h, scale * 1.5, |p| draw_sprite(p, &st.pal, &s.draw, p.area()))?;
+                let bounds = s.backdrop.map_or(s.r, |b| b.bounds(s.r));
+                let (w, h) = ((bounds.w * scale * 1.5).ceil() as u32, (bounds.h * scale * 1.5).ceil() as u32);
+                let bgra = gfx.offscreen(w, h, scale * 1.5, |p| {
+                    if let Some(back) = s.backdrop {
+                        back.paint(p, p.area());
+                    }
+                    draw_sprite(p, &st.pal, &s.draw, p.area().center(s.r.w, s.r.h))
+                })?;
                 let name = file(&format!("-{i}"));
                 os::image::save_png(&dir.join(&name), &Pixels { w, h, bgra })?;
-                sprites.push(serde_json::json!({ "key": s.key, "at": four(s.r), "file": name }));
+                sprites.push(serde_json::json!({ "key": s.key, "at": four(bounds), "file": name }));
             }
             let view = serde_json::json!({
                 "file": file(""), "at": four(r), "radius": views::radius(&what, r.h), "sprites": sprites,
@@ -405,13 +469,17 @@ fn agent(title: &str, phase: Phase) -> Agent {
     Agent { id: title.into(), title: title.into(), project: "Notes".into(), run: String::new(), phase }
 }
 
-fn glass(p: &mut Painter, st: &State, r: Rect, radius: f32) {
+fn glass(p: &mut Painter, st: &State, r: Rect, what: &What) {
+    let radius = views::radius(what, r.h);
     for i in (1..=14).rev() {
         let g = i as f32 * 1.6;
         p.fill(rect(r.x - g, r.y - g + 5.0, r.w + 2.0 * g, r.h + 2.0 * g), radius + g, Color::BLACK.alpha(if st.pal.dark { 0.018 } else { 0.007 }));
     }
     p.fill_gradient(r, radius, &[(0.0, st.pal.tint.0), (1.0, st.pal.tint.1)], false);
-    p.stroke(r, radius, 1.0, st.pal.rim);
+    let border = if matches!(what, What::Island(_)) { views::bar::pill_rim(&st.pal, st.cfg.bar.pill_border, st.cfg.bar.border_strength) } else { Some(smooth_compose::glass::Rim::classic(&st.pal)) };
+    if let Some(rim) = border {
+        p.rim(r, radius, rim);
+    }
 }
 
 /// One view the way the compositor would show it.
@@ -425,6 +493,9 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
             p.stroke(r, q, 2.0, st.pal.accent);
         }
         for s in &out.sprites {
+            if let Some(back) = s.backdrop {
+                back.paint(p, back.bounds(s.r));
+            }
             draw_sprite(p, &st.pal, &s.draw, s.r);
         }
         if let Some((r, c)) = out.wave {
@@ -460,14 +531,14 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
     });
     out
 }
-fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u32, Vec<u8>)> {
+fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32, extra: Option<&mut f32>) -> Result<(u32, u32, Vec<u8>)> {
     let sh = &gfx.shared;
     let mut ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
     let (w, h) = match list.first() {
         None => (1920.0, 130.0),
         Some(x) => {
             let s = views::size(st, sh, ctx, x);
-            (s.0 + 80.0, s.1 + 80.0)
+            (s.0 + 80.0, s.1 + 80.0 + extra.as_deref().copied().unwrap_or_default())
         }
     };
     let (pw, ph) = ((w * scale) as u32, (h * scale) as u32);
@@ -482,14 +553,17 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u
                 for (i, r) in all {
                     let r = r.offset(0.0, h - ctx.h);
                     let what = What::Island(i);
-                    glass(p, st, r, views::radius(&what, r.h));
+                    glass(p, st, r, &what);
                     view(p, st, ctx, &what, r);
                 }
             }
             Some(x) => {
                 let r = rect(40.0, 40.0, w - 80.0, h - 80.0);
-                glass(p, st, r, views::radius(x, r.h));
-                view(p, st, ctx, x, r);
+                glass(p, st, r, x);
+                let out = view(p, st, ctx, x, r);
+                if let (Some(extra), What::Settings(_), Some((viewport, height))) = (extra, x, out.body) {
+                    *extra += (height - viewport.h).max(0.0);
+                }
             }
         }
     })?;
@@ -669,7 +743,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         sky: Sky::Partly,
         day: true,
         hours: (0..24).map(|i| (((16 + i) % 24) as u8, 17.0 - i as f32 * 0.4, if i % 5 == 3 { Sky::Rain } else { Sky::Partly }, i as f32 * 7.0 % 60.0)).collect(),
-        days: (0..7).map(|i| (day.add(i), 6.0 + i as f32, 15.0 + (i % 3) as f32 * 2.0, [Sky::Partly, Sky::Rain, Sky::Clear][i as usize % 3])).collect(),
+        days: (0..7).map(|i| (day.add(i), 6.0 + i as f32, 19.0 + (i % 3) as f32 * 2.0, [Sky::Partly, Sky::Rain, Sky::Clear][i as usize % 3])).collect(),
     });
     let win = |label: &str, used, left, length| Window { label: label.into(), used, resets_at: utc + left, length };
     let plan = |id: &str, name: &str, maker: &str, windows, ago| Plan { id: id.into(), name: name.into(), maker: maker.into(), windows, seen: utc - ago, spare: 0 };

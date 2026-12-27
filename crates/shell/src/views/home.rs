@@ -1,5 +1,5 @@
 //! The pill's main panel: music, timer, things kept, the day.
-use super::bar::{greeting, music_color};
+use super::bar::{degrees, music_color, sky_glyph};
 use crate::state::*;
 use crate::ui::*;
 use smooth_compose::Align;
@@ -76,7 +76,11 @@ pub fn draw(ui: &mut Ui) {
     let w = ui.p.measure(&time, 30.0, 600) + 6.0;
     ui.right(&time, head.cut_right(w), 30.0, 600, c.text);
     head.cut_right(10.0);
-    ui.text(&greeting(st), rect(head.x, head.y + 2.0, head.w, 26.0), 19.0, 600, c.text);
+    let heading = match &st.weather {
+        Some(w) => format!("{}  {}  ·  {}", sky_glyph(w.sky, w.day), degrees(st, w.temp), super::widgets::sky_name(w.sky)),
+        None => tr("Today").to_string(),
+    };
+    ui.text(&heading, rect(head.x, head.y + 2.0, head.w, 26.0), 18.0, 600, c.text);
     ui.text(&capital(&long_date(st.today())), rect(head.x, head.y + 28.0, head.w, 18.0), 12.5, 400, c.dim);
 
     if h.media && st.track.is_some() {

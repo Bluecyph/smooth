@@ -1,19 +1,20 @@
 //! The bar: the islands and the pill at rest.
 use crate::state::*;
 use crate::ui::*;
+use smooth_compose::glass::Rim;
 use smooth_compose::painter::Shared;
 use smooth_compose::Align;
 use smooth_core::agents::Phase;
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Ai, Count, Detail, DiskShows, Island};
+use smooth_core::config::{Ai, AppIndicator, BorderStrength, Count, Detail, DiskShows, GlowColor, IdleDisplay, Island, MinimalStyle, PillBorder};
 use smooth_core::date::{countdown, minutes, Date};
-use smooth_core::feeds::Sky;
-use smooth_core::i18n::{plural, span, tr, weekday_short};
+use smooth_core::feeds::{Sky, Weather};
+use smooth_core::i18n::{capital, long_date, plural, span, tr, weekday_short};
 use smooth_core::{rect, Rect};
 
 pub const H: f32 = 40.0;
-pub const PILL_H: f32 = 46.0;
 pub const SLOT: f32 = 42.0;
+pub const APP_PAD: f32 = 5.0;
 /// The sprite of the mark, among those of the apps.
 const START: &str = "start:";
 /// The picture of a screenshot in the pill.
@@ -21,6 +22,28 @@ const SHOT_H: f32 = 34.0;
 const SHOT_GAP: f32 = 6.0;
 pub const SHOT_ROUND: f32 = 10.0;
 pub const CODE_SIZE: (f32, f32) = (400.0, 196.0);
+
+/// Shared by the live stroke, the style picker and offscreen previews.
+pub fn pill_rim(c: &Palette, style: PillBorder, strength: BorderStrength) -> Option<Rim> {
+    let white = Color::WHITE;
+    let mut rim = match style {
+        PillBorder::Off => return None,
+        PillBorder::Classic => Rim::classic(c),
+        // Two opposite catches of light, fading away across the middle.
+        PillBorder::Gleam => Rim { from: white.alpha(if c.dark { 0.76 } else { 0.94 }), to: c.accent.alpha(if c.dark { 0.05 } else { 0.18 }), diagonal: true, mirror: true },
+        // A continuous pale upper edge with a softer coloured underside.
+        PillBorder::Pearl => Rim { from: white.alpha(if c.dark { 0.54 } else { 0.98 }), to: c.accent.mix(c.text, 0.42).alpha(if c.dark { 0.24 } else { 0.27 }), diagonal: false, mirror: false },
+        PillBorder::Accent => Rim { from: c.accent.mix(white, if c.dark { 0.22 } else { 0.10 }).alpha(0.95), to: c.accent.alpha(0.43), diagonal: true, mirror: false },
+    };
+    let weight = match strength {
+        BorderStrength::Subtle => 0.52,
+        BorderStrength::Normal => 1.0,
+        BorderStrength::Bright => 1.7,
+    };
+    rim.from.a = (rim.from.a * weight).min(1.0);
+    rim.to.a = (rim.to.a * weight).min(1.0);
+    Some(rim)
+}
 
 /// Lays things out from left to right. Without a painter it only measures.
 struct Flow<'u, 'a, 'p> {
@@ -54,17 +77,19 @@ impl<'a, 'p> Flow<'_, 'a, 'p> {
     }
 }
 
-pub fn size(st: &State, sh: &Shared, ctx: Ctx, i: Island) -> (f32, f32) {
-    let h = if i == Island::Pill { pill_height(st) } else { H };
-    let mut f = Flow { ui: None, sh, c: st.pal, x: 0.0, h };
-    island(&mut f, st, ctx, i);
-    (f.x.ceil(), h)
-}
-pub fn pill_height(st: &State) -> f32 {
-    match st.pill() {
-        Pill::Toast => 62.0,
-        _ => PILL_H,
+/// Only a live notification needs extra space above the resting row.
+pub fn height(st: &State, i: Island) -> f32 {
+    if i == Island::Pill && st.pill() == Pill::Toast {
+        62.0
+    } else {
+        H
     }
+}
+
+pub fn size(st: &State, sh: &Shared, ctx: Ctx, i: Island) -> (f32, f32) {
+    let mut f = Flow { ui: None, sh, c: st.pal, x: 0.0, h: height(st, i) };
+    island(&mut f, st, ctx, i);
+    (f.x.ceil(), f.h)
 }
 pub fn draw(ui: &mut Ui, i: Island) {
     let (st, ctx, c, h) = (ui.st, ui.ctx, ui.c, ui.p.area().h);
@@ -89,6 +114,11 @@ pub fn draw(ui: &mut Ui, i: Island) {
 fn detail(st: &State, i: Island) -> String {
     let s = &st.stats;
     match i {
+        Island::Pill if st.pill() == Pill::Idle => match idle_weather(st) {
+            Some(w) => format!("{}, {}, {}", super::widgets::sky_name(w.sky), degrees(st, w.temp), forecast_line(st, w)),
+            None if st.cfg.bar.idle_display != IdleDisplay::Minimal => capital(&long_date(st.today())),
+            None => String::new(),
+        },
         Island::Memory if s.mem_total > 0 => format!("{}, {}", percent(s.mem_used as f32 / s.mem_total as f32), bytes(s.mem_used)),
         Island::Cpu => percent(s.cpu),
         Island::Disk => s.disks.first().map_or(String::new(), |d| match st.cfg.bar.disk {
@@ -283,7 +313,9 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     s.detail = detail;
                 }
             };
-            if let Some(w) = &st.weather {
+            // Keep the forecast accessible when the pill has other content, without
+            // showing a second temperature next to the idle readout.
+            if let Some(w) = st.weather.as_ref().filter(|_| st.cfg.bar.idle_display != IdleDisplay::Weather || st.pill() != Pill::Idle) {
                 chunk(f, tr("Weather"), degrees(st, w.temp), Act::Toggle(What::Weather), &mut |f| {
                     f.text(sky_glyph(w.sky, w.day), 14.0, 400, c.text);
                     f.gap(5.0);
@@ -456,14 +488,91 @@ pub fn level_color(c: &Palette, level: u8) -> Color {
     }
 }
 
+#[derive(Default)]
+struct Indicator {
+    backdrop: Option<AppBackdrop>,
+    mark: Option<(Rect, Color)>,
+}
+
+fn indicator_color(style: AppIndicator, mode: GlowColor, c: &Palette, sample: impl FnOnce() -> Option<Color>) -> Color {
+    // Read the current palette on each repaint so a theme change reaches
+    // all open apps immediately, without scanning or retinting their icons.
+    if style == AppIndicator::Dots || (style == AppIndicator::Glow && mode == GlowColor::BarAccent) {
+        return c.accent;
+    }
+    sample().map_or(c.accent, |mut color| {
+        // Invert before adjusting brightness for the glass, so the glow
+        // contrasts with both the icon and the bar on either theme.
+        if style == AppIndicator::Glow && mode == GlowColor::Inverted {
+            color = Color { r: 1.0 - color.r, g: 1.0 - color.g, b: 1.0 - color.b, a: 1.0 };
+        }
+        let (h, s, l) = color.hsl();
+        if s < 0.06 {
+            return if style == AppIndicator::Glow { Color::from_hsl(0.0, 0.0, if c.dark { l.max(0.48) } else { l.min(0.52) }) } else { c.accent };
+        }
+        Color::from_hsl(h, s.max(0.72), if c.dark { l.clamp(0.57, 0.68) } else { 0.42 })
+    })
+}
+
+/// Use the window list for this monitor. A pin alone never lights up.
+fn indicator(style: AppIndicator, c: &Palette, slot: Rect, ink: Color, windows: usize, active: bool, alert: bool) -> Indicator {
+    if windows == 0 {
+        return Indicator::default();
+    }
+    let backdrop = match style {
+        AppIndicator::Glow => Some(AppBackdrop::Glow(ink.alpha(if active { 1.0 } else { 0.72 }))),
+        AppIndicator::Tile => Some(AppBackdrop::Tile(ink, active)),
+        _ => None,
+    };
+    let mark = if style == AppIndicator::Dots || style == AppIndicator::Line || active || alert || windows > 1 {
+        let w = match (style, active, windows > 1) {
+            (AppIndicator::Line, true, _) => 25.0,
+            (AppIndicator::Line, _, true) => 18.0,
+            (AppIndicator::Line, ..) => 12.0,
+            (_, true, _) => 16.0,
+            (_, _, true) => 9.0,
+            _ if alert => 7.0,
+            _ => 4.0,
+        };
+        let color = match (alert, style, active) {
+            (true, ..) => c.warn,
+            (_, AppIndicator::Dots, true) => c.accent,
+            (_, AppIndicator::Dots, false) => c.faint,
+            (_, _, true) => ink.mix(c.text, 0.25),
+            _ => ink,
+        };
+        let h = if style == AppIndicator::Dots { 3.4 } else { 2.6 };
+        Some((rect(slot.cx() - w / 2.0, slot.bottom() - h - 1.5, w, h), color))
+    } else {
+        None
+    };
+    Indicator { backdrop, mark }
+}
+
+pub(super) fn indicator_sample(ui: &Ui, slot: Rect, style: AppIndicator) {
+    let icon = slot.center(20.0, 20.0).offset(0.0, -1.0);
+    let example = smooth_core::color::rgb(0xf4b340);
+    let ink = indicator_color(style, ui.st.cfg.bar.glow_color, &ui.c, || Some(example));
+    let sample = indicator(style, &ui.c, slot, ink, 1, false, false);
+    if let Some(back) = sample.backdrop {
+        back.paint(ui.p, back.bounds(icon));
+    }
+    ui.p.fill(icon, 5.0, example);
+    ui.p.icon(g::FOLDER, icon, 13.0, Color::BLACK.alpha(0.82));
+    if let Some((r, col)) = sample.mark {
+        ui.p.fill(r, r.h / 2.0, col);
+    }
+}
+
 fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
     let c = f.c;
     let icon = st.cfg.bar.icon_size;
-    f.gap(5.0);
+    f.gap(APP_PAD);
     f.add(SLOT, |ui, r| {
         let a = r.center(36.0, 32.0);
-        ui.out.sprites.push(Sprite { key: START.into(), r: a.center(icon, icon), draw: Drawn::Mark, magnify: true });
-        let s = ui.spot(a, tr("Start"), 11.0, Act::Toggle(What::Start));
+        ui.out.sprites.push(Sprite { key: START.into(), r: a.center(icon, icon), draw: Drawn::Mark, backdrop: None, magnify: true });
+        let start = if st.cfg.general.win_key { Act::Toggle(What::Start) } else { Act::Shortcut(smooth_platform::keys::WindowsShortcut::Start) };
+        let s = ui.spot(a, tr("Start"), 11.0, start);
         s.alt = Act::Open(What::Menu(Menu::Power));
         s.pic = Some(START.into());
     });
@@ -486,23 +595,15 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
                 Some(b) => Drawn::Icon(b, 1.0),
                 None => Drawn::Letter(name),
             };
-            ui.out.sprites.push(Sprite { key: t.id.clone(), r: icon, draw, magnify: true });
-            if !t.windows.is_empty() {
-                let w = if on {
-                    16.0
-                } else if t.windows.len() > 1 {
-                    9.0
-                } else {
-                    4.0
-                };
-                let col = if alert {
-                    c.warn
-                } else if on {
-                    c.accent
-                } else {
-                    c.faint
-                };
-                ui.out.sprites.push(Sprite { key: format!("dot:{}", t.id), r: rect(r.cx() - w / 2.0, r.bottom() - 6.0, w, 3.4), draw: Drawn::Dot(col), magnify: false });
+            let style = st.cfg.bar.app_indicator;
+            let ink = indicator_color(style, st.cfg.bar.glow_color, &c, || match &draw {
+                Drawn::Icon(bitmap, _) if !t.windows.is_empty() => bitmap.icon_tint(),
+                _ => None,
+            });
+            let light = indicator(style, &c, r, ink, t.windows.len(), on, alert);
+            ui.out.sprites.push(Sprite { key: t.id.clone(), r: icon, draw, backdrop: light.backdrop, magnify: true });
+            if let Some((r, col)) = light.mark {
+                ui.out.sprites.push(Sprite { key: format!("dot:{}", t.id), r, draw: Drawn::Dot(col), backdrop: None, magnify: false });
             }
         });
     }
@@ -513,7 +614,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             ui.spot(r.center(36.0, 32.0), tr("More apps"), 11.0, Act::Toggle(What::Widget(Island::Apps)));
         });
     }
-    f.gap(5.0);
+    f.gap(APP_PAD);
 }
 
 /// What an agent is up to.
@@ -526,19 +627,86 @@ pub fn doing(p: Phase) -> &'static str {
         Phase::Working | Phase::Idle => tr("At work"),
     }
 }
-pub fn greeting(st: &State) -> String {
-    let hello = match minutes(st.now) / 60 {
-        5..=11 => tr("Good morning"),
-        12..=17 => tr("Good afternoon"),
-        18..=22 => tr("Good evening"),
-        _ => tr("Good night"),
-    };
-    let name = if st.cfg.general.name.is_empty() { st.user.split(' ').next().unwrap_or("") } else { &st.cfg.general.name };
-    if name.is_empty() {
-        hello.into()
-    } else {
-        format!("{hello}, {name}")
+fn idle_weather(st: &State) -> Option<&Weather> {
+    st.weather.as_ref().filter(|_| st.cfg.bar.idle_display == IdleDisplay::Weather)
+}
+
+fn forecast_line(st: &State, weather: &Weather) -> String {
+    match weather.days.iter().find(|(date, ..)| *date == st.today()) {
+        Some((_, low, high, _)) => format!("↑ {}    ↓ {}", degrees(st, *high), degrees(st, *low)),
+        None => format!("{} {}", tr("Feels like"), degrees(st, weather.feels)),
     }
+}
+
+pub fn animated_idle(st: &State) -> bool {
+    st.cfg.bar.idle_display == IdleDisplay::Minimal && st.cfg.bar.minimal_style == MinimalStyle::Animated && st.pill() == Pill::Idle
+}
+
+fn stars(r: Rect, c: &Palette, icon_size: f32) -> [Sprite; 3] {
+    // Scale the entire 27-unit group, including the distances between stars.
+    let k = (icon_size * 0.70).min(18.0) / 27.0;
+    let star = |index, x: f32, y: f32, w: f32, h: f32, col| Sprite {
+        key: format!("sparkle:{index}"),
+        r: r.center(w * k, h * k).offset((x + 0.5) * k, y * k),
+        draw: Drawn::Sparkle(col, index),
+        backdrop: None,
+        magnify: false,
+    };
+    [star(0, -4.0, 1.0, 20.0, 24.0, c.accent), star(1, 7.5, -7.0, 11.0, 12.0, c.accent.mix(c.text, 0.55)), star(2, 9.0, 6.0, 8.0, 9.0, c.accent)]
+}
+
+fn minimal(ui: &mut Ui, r: Rect) {
+    match ui.st.cfg.bar.minimal_style {
+        MinimalStyle::Line => ui.p.fill(r.center(22.0, 3.0), 1.5, ui.c.accent),
+        MinimalStyle::Animated => ui.out.sprites.extend(stars(r, &ui.c, ui.st.cfg.bar.icon_size)),
+    }
+}
+
+/// Keep the title and detail on the same baselines as the pill changes content.
+fn two_lines(r: Rect) -> (Rect, Rect) {
+    let mut pair = r.center(r.w, 36.0);
+    (pair.cut_top(19.0), pair)
+}
+
+fn idle(f: &mut Flow, st: &State) {
+    let c = f.c;
+    if st.cfg.bar.idle_display == IdleDisplay::Minimal {
+        f.add(64.0, minimal);
+        return;
+    }
+    // The date and weather occupy the same space so loading the forecast
+    // does not jostle the neighbouring islands.
+    f.add(188.0, |ui, r| {
+        let Some(w) = idle_weather(st) else {
+            let date = capital(&long_date(st.today()));
+            let width = (ui.p.measure(&date, 13.0, 600) + 2.0).min(r.w - 24.0);
+            if width + 26.0 <= r.w - 24.0 {
+                let mut area = r.center(width + 26.0, r.h);
+                ui.p.icon(g::CALENDAR, area.cut_left(18.0), 16.0, c.accent);
+                area.cut_left(8.0);
+                ui.text(&date, area, 13.0, 600, c.text);
+            } else {
+                ui.center(&date, r.inset(10.0, 0.0), 12.5, 600, c.text);
+            }
+            return;
+        };
+        let mut area = r.inset(10.0, 0.0);
+        let button = area.cut_left(68.0);
+        let temp = degrees(st, w.temp);
+        let spot = ui.spot(button.center(button.w, 34.0), tr("Weather"), 16.0, Act::Toggle(What::Weather));
+        spot.alt = Act::Open(What::Menu(Menu::Bar));
+        spot.detail = format!("{} · {}", temp, super::widgets::sky_name(w.sky));
+        spot.tip = Some(tr("Weather").into());
+        let mut contents = button;
+        ui.center(sky_glyph(w.sky, w.day), contents.cut_left(27.0), 19.0, 400, c.text);
+        ui.center(&temp, contents, if temp.chars().count() > 3 { 14.0 } else { 17.0 }, 600, c.text);
+        area.cut_left(4.0);
+        ui.p.fill(area.cut_left(1.0).inset(0.0, 10.0), 0.5, c.line);
+        area.cut_left(10.0);
+        let (sky, forecast) = two_lines(area);
+        ui.text(super::widgets::sky_name(w.sky), sky, 13.0, 600, c.text);
+        ui.text(&forecast_line(st, w), forecast, 12.0, 400, c.dim);
+    });
 }
 /// The colour of the album cover, if that is wanted and there is one.
 pub fn music_color(st: &State) -> Color {
@@ -549,19 +717,13 @@ pub fn music_color(st: &State) -> Color {
 pub fn shot_place(st: &State) -> Option<Rect> {
     let p = st.stash.get(st.shot?.id)?.picture?;
     let w = (SHOT_H * p.w as f32 / p.h.max(1) as f32).clamp(SHOT_H, 64.0).round();
-    Some(rect(SHOT_GAP, (PILL_H - SHOT_H) / 2.0, w, SHOT_H))
+    Some(rect(SHOT_GAP, (H - SHOT_H) / 2.0, w, SHOT_H))
 }
 
 fn pill(f: &mut Flow, st: &State) {
     let c = f.c;
     match st.pill() {
-        Pill::Idle => {
-            f.gap(18.0);
-            f.add(8.0, |ui, r| ui.p.circle(r.cx(), r.cy(), 3.5, c.accent));
-            f.gap(9.0);
-            f.text(&greeting(st), 13.5, 600, c.text);
-            f.gap(20.0);
-        }
+        Pill::Idle => idle(f, st),
         Pill::Agents => {
             let list = st.busy_agents();
             let Some(a) = list.first() else { return };
@@ -583,8 +745,9 @@ fn pill(f: &mut Flow, st: &State) {
                 if n > 1 {
                     return ui.text(&title, r, 13.0, 600, if waits { c.warn } else { c.text });
                 }
-                ui.text(&title, rect(r.x, 6.0, r.w, 18.0), 13.0, 600, c.text);
-                ui.text(doing(a.phase), rect(r.x, 23.0, r.w, 16.0), 11.5, 400, if waits { c.warn } else { c.dim });
+                let (name, status) = two_lines(r);
+                ui.text(&title, name, 13.0, 600, c.text);
+                ui.text(doing(a.phase), status, 11.5, 400, if waits { c.warn } else { c.dim });
             });
             f.gap(18.0);
         }
@@ -603,15 +766,16 @@ fn pill(f: &mut Flow, st: &State) {
             let shown = w.clamp(60.0, 210.0);
             f.add(shown, |ui, r| {
                 let full = ui.p.measure(&t.title, 13.0, 600);
-                let (title, artist) = if t.artist.is_empty() { (r, None) } else { (rect(r.x, 6.0, r.w, 18.0), Some(rect(r.x, 23.0, r.w, 16.0))) };
+                let (title, artist) = two_lines(r);
+                let title = if t.artist.is_empty() { r } else { title };
                 let style = Ui::style(13.0, 600, c.text, Align::Left);
                 if full > r.w && st.cfg.look.marquee && st.look.animations {
                     ui.out.marquee = Some((title, t.title.clone(), style));
                 } else {
                     ui.p.text(&t.title, title, style);
                 }
-                if let Some(a) = artist {
-                    ui.text(&t.artist, a, 11.5, 400, c.dim);
+                if !t.artist.is_empty() {
+                    ui.text(&t.artist, artist, 11.5, 400, c.dim);
                 }
             });
             f.gap(14.0);
@@ -659,11 +823,14 @@ fn pill(f: &mut Flow, st: &State) {
                 None => ui.p.icon(g::BELL, r, 20.0, c.dim),
             });
             f.gap(13.0);
-            let body = n.body.replace('\n', " · ");
-            let w = f.sh.measure(&n.title, 13.5, 600, None).0.max(f.sh.measure(&body, 12.5, 400, None).0).clamp(150.0, 330.0).ceil() + 2.0;
+            let title = if n.title.is_empty() { &n.app } else { &n.title };
+            let body = n.body.lines().collect::<Vec<_>>().join(" · ");
+            let detail = if body.is_empty() && title != &n.app { &n.app } else { &body };
+            let w = f.sh.measure(title, 13.5, 600, None).0.max(f.sh.measure(detail, 12.5, 400, None).0).clamp(150.0, 330.0).ceil() + 2.0;
             f.add(w, |ui, r| {
-                ui.text(if n.title.is_empty() { &n.app } else { &n.title }, rect(r.x, 11.0, r.w, 20.0), 13.5, 600, c.text);
-                ui.text(if body.is_empty() { &n.app } else { &body }, rect(r.x, 31.0, r.w, 18.0), 12.5, 400, c.dim);
+                let mut pair = r.center(r.w, 40.0);
+                ui.text(title, if detail.is_empty() { r } else { pair.cut_top(20.0) }, 13.5, 600, c.text);
+                ui.text(detail, pair, 12.5, 400, c.dim);
             });
             f.gap(8.0);
             f.add(30.0, |ui, r| {
@@ -689,8 +856,9 @@ fn pill(f: &mut Flow, st: &State) {
             let (title, sub) = (tr("Screenshot"), tr("Drag it anywhere"));
             let w = f.sh.measure(title, 13.0, 600, None).0.max(f.sh.measure(sub, 11.5, 400, None).0).ceil() + 2.0;
             f.add(w, |ui, r| {
-                ui.text(title, rect(r.x, 6.0, r.w, 18.0), 13.0, 600, c.text);
-                ui.text(sub, rect(r.x, 23.0, r.w, 16.0), 11.5, 400, c.dim);
+                let (first, second) = two_lines(r);
+                ui.text(title, first, 13.0, 600, c.text);
+                ui.text(sub, second, 11.5, 400, c.dim);
             });
             f.gap(20.0);
         }

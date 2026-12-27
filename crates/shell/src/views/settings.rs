@@ -195,6 +195,70 @@ pub fn island_name(i: Island) -> &'static str {
     }
 }
 
+fn pill_borders(l: &mut List) {
+    let title = tr("Pill borders");
+    l.section(title);
+    let area = l.a.cut_top(82.0).inset(0.0, 3.0);
+    let bar = &l.ui.st.cfg.bar;
+    if !l.dry {
+        let ui = &mut l.ui;
+        let c = ui.c;
+        let choices = [(tr("Off"), PillBorder::Off), (tr("Classic"), PillBorder::Classic), (tr("Gleam"), PillBorder::Gleam), (tr("Pearl"), PillBorder::Pearl), (tr("Accent"), PillBorder::Accent)];
+        for ((label, style), cell) in choices.into_iter().zip(area.columns(choices.len(), 7.0)) {
+            let on = bar.pill_border == style;
+            ui.p.fill(cell, ROW_RADIUS, if on { c.accent.alpha(0.14) } else { c.card });
+            if on {
+                ui.p.stroke(cell, ROW_RADIUS, 1.5, c.accent);
+            }
+            let pill = rect(cell.cx() - 38.0, cell.y + 11.0, 76.0, 30.0);
+            ui.p.fill(pill, 15.0, c.solid);
+            if let Some(rim) = super::bar::pill_rim(&c, style, bar.border_strength) {
+                ui.p.rim(pill, 15.0, rim);
+            }
+            for dx in [-8.0, 0.0, 8.0] {
+                ui.p.circle(pill.cx() + dx, pill.cy(), 2.0, c.dim);
+            }
+            ui.center(label, rect(cell.x, cell.y + 44.0, cell.w, 25.0), 13.0, if on { 600 } else { 400 }, if on { c.text } else { c.dim });
+            let s = ui.spot(cell, label, ROW_RADIUS, Act::Set(Rc::new(move |c| c.bar.pill_border = style)));
+            s.role = Role::Radio(on);
+            s.detail = title.into();
+        }
+    }
+    if bar.pill_border != PillBorder::Off {
+        l.pick(
+            tr("Border intensity"),
+            "",
+            picks!(bar.border_strength, bar.border_strength; tr("Subtle") => BorderStrength::Subtle, tr("Normal") => BorderStrength::Normal, tr("Bright") => BorderStrength::Bright),
+        );
+    }
+}
+
+fn app_indicators(l: &mut List) {
+    let title = tr("Running apps");
+    l.section(title);
+    let area = l.a.cut_top(60.0).inset(0.0, 3.0);
+    if l.dry {
+        return;
+    }
+    let ui = &mut l.ui;
+    let c = ui.c;
+    let choices = [(tr("Line"), AppIndicator::Line), (tr("Dots"), AppIndicator::Dots), (tr("Glow"), AppIndicator::Glow), (tr("Tile"), AppIndicator::Tile)];
+    for ((label, style), cell) in choices.into_iter().zip(area.columns(choices.len(), 7.0)) {
+        let on = ui.st.cfg.bar.app_indicator == style;
+        ui.p.fill(cell, ROW_RADIUS, if on { c.accent.alpha(0.14) } else { c.card });
+        if on {
+            ui.p.stroke(cell, ROW_RADIUS, 1.5, c.accent);
+        }
+        let mut q = cell.inset(9.0, 0.0);
+        super::bar::indicator_sample(ui, q.cut_left(42.0).center(42.0, 40.0), style);
+        q.cut_left(7.0);
+        ui.text(label, q, 13.0, if on { 600 } else { 400 }, if on { c.text } else { c.dim });
+        let spot = ui.spot(cell, label, ROW_RADIUS, Act::Set(Rc::new(move |c| c.bar.app_indicator = style)));
+        spot.role = Role::Radio(on);
+        spot.detail = title.into();
+    }
+}
+
 fn rows(l: &mut List, p: Page) {
     let st = l.ui.st;
     let cfg = &st.cfg;
@@ -228,6 +292,7 @@ fn rows(l: &mut List, p: Page) {
             }
             accent(l);
             l.field(tr("Typeface"), tr("Name of an installed font; empty for the system one"), Field::Font, "Segoe UI");
+            pill_borders(l);
             l.section(tr("Motion"));
             l.pick(tr("Character"), "", picks!(cfg.look.style, look.style; tr("Springy") => MotionStyle::Springy, tr("Calm") => MotionStyle::Calm));
             l.pick(tr("Speed"), "", picks!(cfg.look.speed, look.speed; tr("Relaxed") => MotionSpeed::Relaxed, tr("Normal") => MotionSpeed::Normal, tr("Snappy") => MotionSpeed::Snappy));
@@ -258,16 +323,24 @@ fn rows(l: &mut List, p: Page) {
                     l.note(mode);
                 }
             }
-            l.toggle(tr("Floating panels"), tr("Open panels without moving the icons on the bar"), cfg.bar.floating_panels, |c| c.bar.floating_panels ^= true);
-            l.pick(
-                tr("Hide by itself"),
-                tr("Touch the screen edge to bring it back"),
-                picks!(cfg.bar.hide, bar.hide; tr("Never") => Hide::Never, tr("When in the way") => Hide::Covered, tr("Always") => Hide::Always),
-            );
-            match cfg.bar.hide {
-                Hide::Never => l.toggle(tr("Keep space for the bar"), tr("Maximised windows end above it"), cfg.bar.reserve_space, |c| c.bar.reserve_space ^= true),
-                Hide::Covered => l.note(tr("The bar leaves while a window reaches it. The pill still comes out for notifications, codes and the volume.")),
-                Hide::Always => l.note(tr("The pill still comes out for notifications, codes and the volume.")),
+            app_indicators(l);
+            if cfg.bar.app_indicator == AppIndicator::Glow {
+                l.pick(
+                    tr("Glow colour"),
+                    "",
+                    picks!(cfg.bar.glow_color, bar.glow_color; tr("Bar accent") => GlowColor::BarAccent, tr("Icon") => GlowColor::Icon, tr("Inverted") => GlowColor::Inverted),
+                );
+            }
+            l.section(tr("Pill"));
+            l.pick(tr("When idle"), "", picks!(cfg.bar.idle_display, bar.idle_display; tr("Weather") => IdleDisplay::Weather, tr("Date") => IdleDisplay::Date, tr("Minimal") => IdleDisplay::Minimal));
+            if cfg.bar.idle_display == IdleDisplay::Weather && cfg.weather.town.is_none() {
+                l.button(tr("Choose a location"), tr("The date appears until weather is available."), tr("Weather and accounts"), Act::Open(What::Settings(Page::Feeds)));
+            }
+            if cfg.bar.idle_display == IdleDisplay::Minimal {
+                l.pick(tr("Minimal style"), "", picks!(cfg.bar.minimal_style, bar.minimal_style; tr("Line") => MinimalStyle::Line, tr("Animate on hover") => MinimalStyle::Animated));
+                if cfg.bar.minimal_style == MinimalStyle::Animated && !st.look.animations {
+                    l.note(tr("The icon stays still while Windows animation effects are off."));
+                }
             }
             l.section(tr("Islands"));
             l.note(tr("Drag islands along the bar to arrange them."));
