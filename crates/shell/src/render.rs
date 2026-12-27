@@ -274,6 +274,18 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             What::Quick(Quick::Main)
         }
         "sound" => What::Quick(Quick::Sound),
+        "sound-mixer" | "sound-mixer-empty" | "sound-many-devices" | "sound-mixer-many" => {
+            if matches!(name, "sound-many-devices" | "sound-mixer-many") {
+                st.sound.devices.extend((1..=20).map(|i| os::audio::Device { id: format!("output-{i}"), name: format!("Virtual output {i}"), ..Default::default() }));
+            }
+            if name == "sound-mixer-empty" {
+                st.sound.sessions.clear();
+            }
+            if name == "sound-mixer-many" {
+                st.sound.sessions.extend((1..=10).map(|i| os::audio::Session { exe: format!("Player {i}.exe"), volume: i as f32 / 10.0, muted: false, playing: true }));
+            }
+            What::Quick(if name == "sound-many-devices" { Quick::Sound } else { Quick::Mixer })
+        }
         "inputs" | "voice" | "voice-muted" | "voice-quick" | "voice-camera" | "voice-bar" | "camera-only" | "mic-only" | "status-devices" => {
             st.sound.inputs = vec![
                 os::audio::Input { id: "desk".into(), name: "Desk microphone".into(), active: true, apps: vec!["Discord.exe".into()], ..Default::default() },

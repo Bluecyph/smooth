@@ -54,6 +54,7 @@ pub enum Quick {
     Wifi,
     Bluetooth,
     Sound,
+    Mixer,
     Inputs,
     Power,
 }

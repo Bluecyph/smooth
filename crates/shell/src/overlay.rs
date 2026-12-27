@@ -1205,6 +1205,7 @@ mod tests {
         assert!(inputs.same_target(&inputs));
         assert!(!main.same_target(&inputs));
         assert!(main.same_target(&Panel::new(What::Quick(Quick::Sound), 3, Rect::default())));
+        assert!(main.same_target(&Panel::new(What::Quick(Quick::Mixer), 3, Rect::default())));
         assert!(!main.same_target(&Panel::from_button(What::Home, 3, Slot::Bar(Island::Status), Rect::default())));
         let forecast = Panel::from_button(What::Weather, 3, Slot::Bar(Island::Pill), Rect::default());
         assert!(!forecast.same_target(&Panel::from_button(What::Weather, 3, Slot::Bar(Island::Status), Rect::default())));

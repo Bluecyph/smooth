@@ -48,6 +48,12 @@ impl App {
             }
             // It must not take the keyboard from whatever the screenshot is for.
             Act::Open(What::Shot) => self.open_soft(What::Shot, at.monitor, at.from),
+            // The microphone and volume buttons are separate anchors. Switching tabs inside
+            // a floating Sound panel should keep it over the button that opened it.
+            Act::Open(w @ What::Quick(Quick::Sound | Quick::Mixer | Quick::Inputs)) if at.slot == Slot::Pop => {
+                let from = self.shown.panel.as_ref().filter(|p| p.monitor == at.monitor && matches!(p.what, What::Quick(Quick::Sound | Quick::Mixer | Quick::Inputs))).map(|p| p.from);
+                self.open(w, Some(at.monitor), from)
+            }
             Act::Open(w) => {
                 let from = matches!(w, What::Windows(_)).then_some(at.from);
                 self.open(w, Some(at.monitor), from)

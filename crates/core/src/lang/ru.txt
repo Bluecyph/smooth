@@ -141,6 +141,7 @@ Power = Питание
 Brightness = Яркость
 Volume = Громкость
 Volume mixer = Микшер громкости
+Mixer = Микшер
 Quiet = Без звука
 Dark = Тёмная
 Light = Светлая
