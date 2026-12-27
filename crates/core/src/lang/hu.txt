@@ -563,3 +563,6 @@ Open Spotify and try again = Nyisd meg a Spotifyt, és próbáld újra
 Check Liked Songs in Spotify = Ellenőrizd a Kedvelt dalokat a Spotifyban
 Open Spotify to check Liked Songs = A Kedvelt dalok ellenőrzéséhez nyisd meg a Spotifyt
 Switches power plans = Energiasémát vált
+Website icons = Webhelyikonok
+Ask pinned sites for icons without sending the page address = Ikonok lekérése a rögzített webhelyekről az oldal címének elküldése nélkül
+Icons are saved on this PC. Smooth checks GitHub for updates unless disabled. Optional connections include weather, calendars and public GitHub contributions. Web searches open in your browser. = Az ikonok ezen a gépen tárolódnak. A Smooth a GitHubon keres frissítéseket, ha ezt nem tiltod le. Külön engedélyezheted az időjárás, a naptárak és a nyilvános GitHub-tevékenység lekérését. A webes keresések a böngésződben nyílnak meg.

@@ -565,3 +565,6 @@ Open Spotify and try again = 请打开 Spotify 后重试
 Check Liked Songs in Spotify = 在 Spotify 中查看“已点赞的歌曲”
 Open Spotify to check Liked Songs = 打开 Spotify 查看“已点赞的歌曲”
 Switches power plans = 切换电源计划
+Website icons = 网站图标
+Ask pinned sites for icons without sending the page address = 向已固定的网站请求图标，不发送具体页面地址
+Icons are saved on this PC. Smooth checks GitHub for updates unless disabled. Optional connections include weather, calendars and public GitHub contributions. Web searches open in your browser. = 图标保存在本机。除非关闭更新检查，否则 Smooth 会在 GitHub 上检查更新。你可以选择是否获取天气、日历和 GitHub 公开贡献记录。网页搜索会在浏览器中打开。

@@ -565,3 +565,6 @@ Open Spotify and try again = Spotify’ı açıp tekrar dene
 Check Liked Songs in Spotify = Spotify’da Beğenilen Şarkılar’ı kontrol et
 Open Spotify to check Liked Songs = Beğenilen Şarkılar’ı kontrol etmek için Spotify’ı aç
 Switches power plans = Güç planını değiştirir
+Website icons = Web sitesi simgeleri
+Ask pinned sites for icons without sending the page address = Sayfa adresini göndermeden sabitlenen sitelerden simgelerini iste
+Icons are saved on this PC. Smooth checks GitHub for updates unless disabled. Optional connections include weather, calendars and public GitHub contributions. Web searches open in your browser. = Simgeler bu bilgisayara kaydedilir. Devre dışı bırakmadığın sürece Smooth, GitHub’da güncellemeleri kontrol eder. İstersen hava durumu, takvimler ve GitHub’daki herkese açık katkılar için bağlantı kurabilirsin. Web aramaları tarayıcında açılır.

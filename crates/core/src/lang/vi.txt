@@ -566,3 +566,6 @@ Open Spotify and try again = Mở Spotify rồi thử lại
 Check Liked Songs in Spotify = Kiểm tra Bài hát đã thích trên Spotify
 Open Spotify to check Liked Songs = Mở Spotify để kiểm tra Bài hát đã thích
 Switches power plans = Chuyển chế độ nguồn
+Website icons = Biểu tượng trang web
+Ask pinned sites for icons without sending the page address = Lấy biểu tượng từ các trang web đã ghim mà không gửi địa chỉ trang
+Icons are saved on this PC. Smooth checks GitHub for updates unless disabled. Optional connections include weather, calendars and public GitHub contributions. Web searches open in your browser. = Biểu tượng được lưu trên máy tính này. Smooth kiểm tra bản cập nhật trên GitHub trừ khi bạn tắt tính năng này. Bạn có thể bật kết nối để xem thời tiết, lịch và các đóng góp công khai trên GitHub. Tìm kiếm trên web sẽ mở trong trình duyệt.

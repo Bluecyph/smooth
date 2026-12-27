@@ -562,3 +562,6 @@ Open Spotify and try again = Apri Spotify e riprova
 Check Liked Songs in Spotify = Controlla i Brani che ti piacciono su Spotify
 Open Spotify to check Liked Songs = Apri Spotify per controllare i Brani che ti piacciono
 Switches power plans = Cambia piano energetico
+Website icons = Icone dei siti web
+Ask pinned sites for icons without sending the page address = Richiedi le icone ai siti aggiunti senza inviare l’indirizzo della pagina
+Icons are saved on this PC. Smooth checks GitHub for updates unless disabled. Optional connections include weather, calendars and public GitHub contributions. Web searches open in your browser. = Le icone vengono salvate su questo PC. Smooth cerca aggiornamenti su GitHub se non disattivi l’opzione. Le connessioni facoltative includono meteo, calendari e contributi pubblici su GitHub. Le ricerche web si aprono nel browser.

@@ -564,3 +564,6 @@ Open Spotify and try again = Spotify를 열고 다시 시도하세요
 Check Liked Songs in Spotify = Spotify에서 좋아요 표시한 곡 확인
 Open Spotify to check Liked Songs = Spotify를 열어 좋아요 표시한 곡 확인
 Switches power plans = 전원 관리 옵션 전환
+Website icons = 웹사이트 아이콘
+Ask pinned sites for icons without sending the page address = 페이지 주소를 보내지 않고 고정한 사이트에 아이콘 요청
+Icons are saved on this PC. Smooth checks GitHub for updates unless disabled. Optional connections include weather, calendars and public GitHub contributions. Web searches open in your browser. = 아이콘은 이 PC에 저장됩니다. 업데이트 확인을 끄지 않으면 Smooth가 GitHub에서 업데이트를 확인합니다. 날씨, 캘린더, GitHub 공개 기여 내역은 선택한 경우에만 가져옵니다. 웹 검색은 브라우저에서 열립니다.
