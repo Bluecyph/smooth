@@ -37,6 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tick {
     Minute,
+    Power,
     Second,
     Stats,
     /// Something the pill shows has run out.
@@ -269,7 +270,7 @@ impl App {
             net: net::start(link.post(Msg::Net)),
             notes: st.cfg.reads_notifications().then(|| notify::start(link.post(Msg::Notes))),
             light: power::brightness(link.post(Msg::Screens)),
-            power: power::schemes(link.post(Msg::Schemes)),
+            power: power::schemes(link.post(Msg::Schemes), link.post(Msg::PowerFailed)),
             stats: jobs::stats(&link),
             clips: jobs::clips(&link),
             loader: Loader::new(&link),
@@ -545,6 +546,11 @@ impl App {
 
     fn tick(&mut self, t: Tick) {
         match t {
+            Tick::Power => {
+                if matches!(self.panel(), Some(What::Quick(Quick::Power | Quick::Main))) {
+                    self.refresh_power_choices();
+                }
+            }
             Tick::Minute => {
                 self.st.now = util::local_now();
                 self.dirty |= topic::CLOCK | topic::AGENDA;
@@ -756,6 +762,9 @@ impl App {
                 }
             }
             Ev::Settings(what) => {
+                if matches!(self.panel(), Some(What::Quick(Quick::Power | Quick::Main))) {
+                    self.later(Tick::Power, 200);
+                }
                 // SPI_SETDESKWALLPAPER
                 if what == 0x14 {
                     self.wallpaper();
@@ -788,6 +797,8 @@ impl App {
             Ev::Power => {
                 if self.power() {
                     self.refresh_power();
+                } else if matches!(self.panel(), Some(What::Quick(Quick::Main | Quick::Power))) {
+                    self.later(Tick::Power, 150);
                 }
             }
             Ev::Explorer => {
@@ -969,6 +980,7 @@ impl App {
                     self.dirty |= topic::SOUND;
                 }
             }
+            Msg::PowerFailed(()) => self.say(tr("Windows did not allow it"), tr("Power settings")),
             Msg::Schemes((mode, plans)) => {
                 if (st.mode, &st.plans) != (mode, &plans) {
                     (st.mode, st.plans) = (mode, plans);
@@ -1579,8 +1591,11 @@ impl App {
         }
         power_source_changed(before, b)
     }
-    fn refresh_power(&mut self) {
+    fn refresh_power_choices(&self) {
         let _ = self.to.power.send(power::Pick::Refresh);
+    }
+    fn refresh_power(&mut self) {
+        self.refresh_power_choices();
         let _ = self.to.light.send(power::Cmd::Refresh);
     }
     /// Give the time since the last look to the app that was in front, unless nobody was there.
@@ -1710,7 +1725,9 @@ impl App {
                 self.st.now = util::local_now();
             }
             What::Quick(q) => {
-                let _ = self.to.power.send(power::Pick::Refresh);
+                if matches!(q, Quick::Main | Quick::Power) {
+                    self.refresh_power_choices();
+                }
                 let _ = self.to.light.send(power::Cmd::Refresh);
                 match q {
                     Quick::Wifi | Quick::Bluetooth => {
