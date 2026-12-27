@@ -54,6 +54,7 @@ pub enum Quick {
     Wifi,
     Bluetooth,
     Sound,
+    Inputs,
     Power,
 }
 
@@ -215,6 +216,10 @@ pub enum Act {
     Mixer,
     Mute,
     MuteApp(String, bool),
+    MicMute(String, bool),
+    Voice(os::voice::Discord, os::voice::Button),
+    ShowDiscord,
+    FluxerMenu,
     Mode(os::power::Mode),
     Plan(u128),
     Tray(usize),
@@ -380,6 +385,7 @@ pub struct State {
     pub cover: Option<(Arc<Pixels>, Rc<Bitmap>, Option<Color>)>,
     pub levels: [f32; os::audio::BANDS],
     pub sound: os::audio::Sound,
+    pub discord: Option<os::voice::Discord>,
     pub mixer: bool,
     pub net: os::net::Net,
     pub battery: Option<os::power::Battery>,
@@ -472,6 +478,7 @@ impl State {
             cover: None,
             levels: Default::default(),
             sound: Default::default(),
+            discord: None,
             mixer: false,
             net: Default::default(),
             battery: None,
@@ -575,6 +582,21 @@ impl State {
     }
     pub fn app(&self, id: &str) -> Option<&os::apps::App> {
         self.apps.iter().find(|a| a.id == id)
+    }
+    pub fn mic_active(&self) -> bool {
+        !self.in_use.microphone.is_empty() || self.sound.inputs.iter().any(|i| i.active)
+    }
+    /// The client provides its own mute and deafen actions while connected.
+    /// Quick settings keeps the shortcut available even after capture stops.
+    pub fn fluxer_tray(&self, require_capture: bool) -> Option<usize> {
+        let fluxer = |s: &str| s.rsplit('\\').next().is_some_and(|name| name.eq_ignore_ascii_case("Fluxer.exe"));
+        if !self.cfg.bar.call_controls {
+            return None;
+        }
+        if require_capture && !self.in_use.microphone.iter().chain(self.sound.inputs.iter().filter(|i| i.active).flat_map(|i| &i.apps)).any(|s| fluxer(s)) {
+            return None;
+        }
+        self.tray.iter().position(|t| t.available() && fluxer(&t.program))
     }
     pub fn pins(&self) -> &[String] {
         self.cfg.bar.pins.as_deref().unwrap_or(&self.taskbar_pins)

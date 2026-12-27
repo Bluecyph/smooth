@@ -122,6 +122,7 @@ struct Passing {
 
 pub struct Services {
     pub audio: Sender<audio::Cmd>,
+    pub voice: Sender<os::voice::Cmd>,
     pub media: Sender<media::Cmd>,
     pub spotify: Sender<(os::spotify::Song, Option<Instant>)>,
     pub net: Sender<net::Cmd>,
@@ -265,7 +266,8 @@ impl App {
         st.claude_ready = crate::install::claude_ready();
         st.autostart = crate::install::autostart();
         let to = Services {
-            audio: audio::start(link.post(Msg::Sound)),
+            audio: audio::start(link.post(Msg::Sound), link.post(Msg::MicFailed)),
+            voice: os::voice::start(st.cfg.bar.call_controls, link.post(Msg::Voice)),
             media: media::start(link.post(Msg::Track), link.post(Msg::Players)),
             spotify: jobs::spotify(&link),
             net: net::start(link.post(Msg::Net)),
@@ -994,6 +996,19 @@ impl App {
                     if turned && self.bubble.1.volume(Instant::now()) {
                         self.instead_of_bubble();
                     }
+                } else if mine && st.sound.inputs != s.inputs {
+                    st.sound.inputs = s.inputs;
+                    self.dirty |= topic::SOUND;
+                }
+            }
+            Msg::MicFailed(()) => self.say(tr("Microphone"), tr("Could not confirm the change. Check the device in Windows.")),
+            Msg::Voice(update) => {
+                if st.cfg.bar.call_controls {
+                    st.discord = update.call;
+                    self.dirty |= topic::PRIVACY;
+                    if update.failed {
+                        self.say("Discord", tr("Could not confirm the change. Check your voice controls in Discord."));
+                    }
                 }
             }
             Msg::Net(n) => {
@@ -1019,6 +1034,12 @@ impl App {
                 }
             }
             Msg::InUse(v) => {
+                if st.in_use.microphone != v.microphone {
+                    let _ = self.to.audio.send(audio::Cmd::MicActivity(!v.microphone.is_empty()));
+                    if st.cfg.bar.call_controls {
+                        let _ = self.to.voice.send(os::voice::Cmd::Refresh);
+                    }
+                }
                 st.in_use = v;
                 self.dirty |= topic::PRIVACY;
             }
@@ -1766,7 +1787,7 @@ impl App {
     /// Have ready what a panel is going to show.
     fn prepare(&mut self, w: &What) {
         self.st.mixer = false;
-        let watch = matches!(w, What::Quick(Quick::Sound));
+        let watch = matches!(w, What::Quick(Quick::Sound | Quick::Inputs));
         let _ = self.to.audio.send(audio::Cmd::Watch(watch));
         match w {
             What::Start => {
@@ -2192,6 +2213,10 @@ impl App {
         if was.feeds.site_icons != now.feeds.site_icons || was.bar.pins != now.bar.pins || was.bar.start_pins != now.bar.start_pins || was.bar.icons != now.bar.icons {
             self.to.loader.reset_sites();
             self.st.icons.borrow_mut().retain(|key, _| !crate::icons::site_candidate(key));
+        }
+        if was.bar.call_controls != now.bar.call_controls {
+            self.st.discord = None;
+            let _ = self.to.voice.send(os::voice::Cmd::Enabled(now.bar.call_controls));
         }
         if (was.bar.pill_border, was.bar.border_strength) != (now.bar.pill_border, now.bar.border_strength) {
             for s in &mut self.screens {

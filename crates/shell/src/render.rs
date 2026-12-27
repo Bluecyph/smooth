@@ -266,6 +266,31 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             What::Quick(Quick::Main)
         }
         "sound" => What::Quick(Quick::Sound),
+        "inputs" | "voice" | "voice-muted" | "voice-quick" | "voice-camera" | "voice-bar" | "camera-only" | "mic-only" => {
+            st.sound.inputs = vec![
+                os::audio::Input { id: "desk".into(), name: "Desk microphone".into(), active: true, apps: vec!["Discord.exe".into()], ..Default::default() },
+                os::audio::Input { id: "headset".into(), name: "Headset microphone".into(), muted: true, ..Default::default() },
+                os::audio::Input { id: "cam".into(), name: "Webcam".into(), ..Default::default() },
+            ];
+            let on = name == "voice-muted";
+            st.discord = Some(os::voice::Discord { window: 0, pid: 0, muted: on, deafened: on });
+            if matches!(name, "voice-camera" | "camera-only" | "voice-bar") {
+                st.in_use.camera.push("Camera.exe".into());
+            }
+            if matches!(name, "camera-only" | "mic-only") {
+                st.discord = None;
+                st.sound.inputs[0].active = name == "mic-only";
+            }
+            match name {
+                "inputs" => What::Quick(Quick::Inputs),
+                "voice-quick" => What::Quick(Quick::Main),
+                "voice-bar" => {
+                    st.cfg.repair();
+                    return Some(vec![]);
+                }
+                _ => What::Island(Island::Privacy),
+            }
+        }
         "power" => What::Quick(Quick::Power),
         "weather" => What::Weather,
         "menu" => What::Menu(Menu::App("Notes".into())),
@@ -574,7 +599,7 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32, extra: Option<&mu
 fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     let mut cfg = Config::default();
     cfg.general.name = "Ada".into();
-    cfg.bar.order = vec![Island::Wallpaper, Island::Github, Island::Cpu, Island::Memory, Island::Status, Island::Pill, Island::Apps, Island::Ai, Island::Disk, Island::ShowDesktop];
+    cfg.bar.order = vec![Island::Wallpaper, Island::Cpu, Island::Memory, Island::Pill, Island::Apps, Island::Status, Island::Privacy, Island::Ai, Island::Github, Island::Disk, Island::ShowDesktop];
     cfg.weather.town = Some(Town { name: "Kraków".into(), region: "Małopolskie, Polska".into(), lat: 50.0, lon: 20.0 });
     cfg.feeds.github = "ada".into();
     cfg.bar.hidden_apps = vec!["Hidden".into()];
@@ -671,6 +696,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     let dev = |id: &str, name: &str, h| os::audio::Device { id: id.into(), name: name.into(), headphones: h };
     let ses = |exe: &str, volume, muted| os::audio::Session { exe: exe.into(), volume, muted, playing: true };
     st.sound = os::audio::Sound {
+        inputs: Vec::new(),
         volume: 0.62,
         muted: false,
         device: "a".into(),

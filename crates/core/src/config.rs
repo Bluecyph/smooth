@@ -123,6 +123,7 @@ pub enum Island {
     Wallpaper,
     Tray,
     ShowDesktop,
+    Privacy,
 }
 
 impl Island {
@@ -139,11 +140,12 @@ impl Island {
         Island::ScreenTime,
         Island::Wallpaper,
         Island::Tray,
+        Island::Privacy,
         Island::ShowDesktop,
     ];
-    /// The pill and the apps are the bar itself; the rest can be switched off.
+    /// Fixed islands keep their place in the order even when temporarily empty.
     pub fn fixed(self) -> bool {
-        matches!(self, Island::Pill | Island::Apps | Island::Status)
+        matches!(self, Island::Pill | Island::Apps | Island::Status | Island::Privacy)
     }
 }
 
@@ -204,6 +206,8 @@ pub struct Bar {
     pub edge: Edge,
     /// Anchor the app group at the screen midpoint instead of centring the entire row.
     pub center_apps: bool,
+    /// Offer voice controls for supported desktop clients.
+    pub call_controls: bool,
     /// Shown only when the pill has no time-sensitive content.
     pub idle_display: IdleDisplay,
     pub minimal_style: MinimalStyle,
@@ -370,11 +374,12 @@ impl Default for Bar {
         Self {
             edge: Edge::Bottom,
             center_apps: true,
+            call_controls: true,
             idle_display: IdleDisplay::Weather,
             minimal_style: MinimalStyle::default(),
             pill_border: PillBorder::Classic,
             border_strength: BorderStrength::Normal,
-            order: vec![Disk, Memory, Cpu, Status, Pill, Apps, Ai],
+            order: vec![Disk, Memory, Cpu, Pill, Apps, Status, Privacy, Ai],
             all_screens: true,
             apps_on: AppsOn::Windows,
             floating_panels: false,
@@ -491,6 +496,17 @@ impl Config {
                 self.bar.order.insert(at.min(self.bar.order.len()), must);
             }
         }
+        // On older layouts put Privacy just outside Status, keeping adjacent tray icons together.
+        let order = &mut self.bar.order;
+        if !order.contains(&Island::Privacy) {
+            let status = order.iter().position(|i| *i == Island::Status).unwrap();
+            let at = if order[..status].contains(&Island::Apps) {
+                status + 1 + usize::from(order.get(status + 1) == Some(&Island::Tray))
+            } else {
+                status - usize::from(order[..status].last() == Some(&Island::Tray))
+            };
+            order.insert(at, Island::Privacy);
+        }
         self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0.3, 0.95) } else { 0.62 };
         self.bar.icon_size = if self.bar.icon_size.is_finite() { self.bar.icon_size.clamp(Bar::ICON_SIZE_MIN, Bar::ICON_SIZE_MAX).round() } else { 26.0 };
         if !matches!(self.look.accent.as_str(), "" | "windows") && Color::parse(&self.look.accent).is_none() {
@@ -516,6 +532,14 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn optional_voice_controls_preserve_existing_layout() {
+        let mut c = Config::parse("[bar]\ncenter_apps = false");
+        assert!(c.bar.call_controls && !c.bar.center_apps);
+        c.bar.call_controls = false;
+        assert_eq!(Config::parse(&toml::to_string(&c).unwrap()), c);
+    }
+
     #[test]
     fn running_apps_default_to_line_and_preserve_saved_styles() {
         assert_eq!(Config::default().bar.app_indicator, AppIndicator::Line);
@@ -571,6 +595,48 @@ mod tests {
     }
 
     #[test]
+    fn privacy_migrates_outside_status_without_splitting_the_tray() {
+        use Island::*;
+        assert_eq!(Config::default().bar.order, [Disk, Memory, Cpu, Pill, Apps, Status, Privacy, Ai]);
+        for (before, after) in [
+            (vec![Pill, Apps, Status, Ai], vec![Pill, Apps, Status, Privacy, Ai]),
+            (vec![Status, Pill, Apps], vec![Privacy, Status, Pill, Apps]),
+            (vec![Pill, Apps, Tray, Status], vec![Pill, Apps, Tray, Status, Privacy]),
+            (vec![Pill, Apps, Status, Tray, Ai], vec![Pill, Apps, Status, Tray, Privacy, Ai]),
+            (vec![Cpu, Tray, Status, Apps, Pill], vec![Cpu, Privacy, Tray, Status, Apps, Pill]),
+            (vec![Status, Tray, Apps, Pill], vec![Privacy, Status, Tray, Apps, Pill]),
+        ] {
+            let mut old = Config::default();
+            old.bar.order = before;
+            let migrated = Config::parse(&toml::to_string(&old).unwrap());
+            assert_eq!(migrated.bar.order, after);
+            assert_eq!(Config::parse(&toml::to_string(&migrated).unwrap()), migrated);
+        }
+    }
+
+    #[test]
+    fn privacy_keeps_its_own_position_when_voice_controls_are_off() {
+        use Island::*;
+        let mut c = Config::parse("[bar]\ncall_controls = false\norder = ['pill', 'privacy', 'apps', 'status', 'privacy']");
+        assert_eq!(c.bar.order, [Pill, Privacy, Apps, Status]);
+        c.bar.order = vec![Status, Pill, Apps, Privacy];
+        assert_eq!(Config::parse(&toml::to_string(&c).unwrap()), c);
+    }
+
+    #[test]
+    fn drag_order_across_apps_survives_a_restart() {
+        use Island::*;
+        let mut c = Config::parse("[bar]\ncenter_apps = true\napps_on = 'windows'\norder = ['pill','apps','status','privacy','ai','network']");
+        assert_eq!(c.bar.order, [Pill, Apps, Status, Privacy, Ai, Network]);
+        assert_eq!(c.bar.apps_on, AppsOn::Windows);
+        c.bar.order = vec![ShowDesktop, Status, Privacy, Apps, Pill, Network, Ai];
+        for centered in [true, false] {
+            c.bar.center_apps = centered;
+            assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
+        }
+    }
+
+    #[test]
     fn middle_click_keeps_the_old_default_and_remembers_the_choice() {
         let mut c = Config::parse("[bar]\nmagnify = false");
         assert!(!c.bar.middle_click_closes);
@@ -604,7 +670,7 @@ mod tests {
         assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
         c.bar.toggle_tray_pin("app:chat:1");
         assert_eq!(c.bar.tray_pins, ["guid:2222"]);
-        c.bar.order.rotate_left(1);
+        c.bar.order.rotate_left(2);
         c.bar.toggle_tray_pin("guid:2222");
         c.bar.toggle_tray_pin("app:chat:1");
         assert_eq!(c.bar.order.last(), Some(&Island::Tray));
@@ -623,7 +689,7 @@ mod tests {
     fn one_bad_value_costs_one_value() {
         let c = Config::parse("[look]\ntint = \"lots\"\nglass = \"solid\"\n[general]\nname = \"Ola\"\nsize = \"gigantic\"\n[bar]\norder = [\"cpu\", \"cpu\"]\n");
         assert_eq!((c.look.glass, c.look.tint, c.general.name.as_str(), c.general.size), (Glass::Solid, 0.62, "Ola", Size::Normal));
-        for must in [Island::Pill, Island::Apps, Island::Status] {
+        for must in [Island::Pill, Island::Apps, Island::Status, Island::Privacy] {
             assert_eq!(c.bar.order.iter().filter(|i| **i == must).count(), 1);
         }
         assert_eq!(Config::parse("not toml ["), Config::default());

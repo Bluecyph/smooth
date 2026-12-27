@@ -336,6 +336,38 @@ impl App {
                 let _ = self.to.audio.send(audio::Cmd::ToggleMute);
                 self.dirty |= topic::SOUND;
             }
+            Act::MicMute(id, on) => {
+                if self.run.hands_off || !self.st.sound.inputs.iter().any(|i| i.id == id && i.muted != on) {
+                    return;
+                }
+                if self.to.audio.send(audio::Cmd::MicMute(id, on)).is_err() {
+                    self.say(tr("Microphone"), tr("Could not confirm the change. Check the device in Windows."));
+                }
+            }
+            Act::Voice(call, button) => {
+                if self.run.hands_off || !self.st.cfg.bar.call_controls {
+                    return;
+                }
+                let cmd = smooth_platform::voice::Cmd::Toggle(call, button, Instant::now());
+                if self.st.discord != Some(call) || self.to.voice.send(cmd).is_err() {
+                    self.say("Discord", tr("Could not confirm the change. Check your voice controls in Discord."));
+                }
+            }
+            Act::ShowDiscord => {
+                if let Some(call) = self.st.discord.filter(|c| !self.run.hands_off && wins::pid(util::hwnd(c.window)) == c.pid) {
+                    self.close(false);
+                    wins::activate(call.window);
+                }
+            }
+            Act::FluxerMenu => {
+                if !self.run.hands_off {
+                    if let Some(i) = self.st.fluxer_tray(false) {
+                        if util::process_path(tray::owner_pid(&self.st.tray[i])).is_some_and(|p| util::file_stem(&p).eq_ignore_ascii_case("Fluxer")) {
+                            self.tray_icon(i, at, tray::Click::Right);
+                        }
+                    }
+                }
+            }
             Act::MuteApp(exe, on) => {
                 for s in self.st.sound.sessions.iter_mut().filter(|s| s.exe == exe) {
                     s.muted = on;

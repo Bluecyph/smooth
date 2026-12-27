@@ -15,6 +15,7 @@ use smooth_core::{rect, Rect};
 pub const H: f32 = 40.0;
 pub const SLOT: f32 = 42.0;
 pub const APP_PAD: f32 = 5.0;
+pub const COMPACT: f32 = 44.0;
 /// The sprite of the mark, among those of the apps.
 const START: &str = "start:";
 /// The picture of a screenshot in the pill.
@@ -107,6 +108,31 @@ pub fn draw(ui: &mut Ui, i: Island) {
             _ => None,
         };
     }
+    let a = ui.p.area();
+    if a.w <= COMPACT + 1.0 {
+        match i {
+            Island::Pill if st.pill() == Pill::Idle && st.cfg.bar.idle_display == IdleDisplay::Minimal => return minimal(ui, a),
+            Island::Pill => return ui.p.icon(g::BELL, a, 18.0, c.accent),
+            Island::Status => {
+                ui.p.icon(net_glyph(st), a, 17.0, c.text);
+                ui.spot(a, tr("Quick settings"), a.h / 2.0, Act::Toggle(What::Quick(Quick::Main))).alt = Act::Open(What::Menu(Menu::Bar));
+                return;
+            }
+            Island::Privacy => {
+                let mut r = a;
+                let mic = st.mic_active() || st.discord.is_some();
+                if !st.in_use.camera.is_empty() {
+                    let w = if mic { r.w * 0.5 } else { r.w };
+                    camera_button(ui, r.cut_right(w));
+                }
+                if mic {
+                    inputs_button(ui, r, Act::Toggle(What::Quick(Quick::Inputs)));
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
     island(&mut Flow { ui: Some(ui), sh, c, x: 0.0, h }, st, ctx, i);
 }
 
@@ -170,7 +196,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
         Island::ScreenTime => w("Screen time"),
         Island::Wallpaper => w("Wallpaper"),
         Island::ShowDesktop => Some((super::settings::island_name(i).into(), Act::ShowDesktop)),
-        Island::Status | Island::Apps | Island::Tray => None,
+        Island::Status | Island::Apps | Island::Tray | Island::Privacy => None,
     }
 }
 
@@ -290,6 +316,109 @@ fn tray(f: &mut Flow, st: &State, ctx: Ctx) {
     f.gap(5.0);
 }
 
+const VOICE_WIDTH: f32 = 96.0;
+
+/// Shared with Quick settings, including when only a compact status button fits.
+pub(super) fn voice_controls(ui: &mut Ui, mut r: Rect, call: smooth_platform::voice::Discord) {
+    use smooth_platform::voice::Button;
+    let (st, c) = (ui.st, ui.c);
+    ui.p.fill(r, 14.0, c.accent.alpha(0.13));
+    let logo = r.cut_left(32.0);
+    let id = st.owner.get(&call.window).map(String::as_str).unwrap_or("com.squirrel.Discord.Discord");
+    if let Some(icon) = st.icon(id) {
+        ui.p.image_fit(&icon, logo.center(18.0, 18.0), 1.0);
+    } else {
+        ui.center("D", logo, 13.0, 600, c.text);
+    }
+    let spot = ui.spot(logo, "Discord", 12.0, Act::ShowDiscord);
+    spot.tip = Some(tr("Discord voice chat").into());
+    spot.alt = Act::Open(What::Quick(Quick::Inputs));
+    for (button, glyph) in [(Button::Mic, g::MIC), (Button::Deafen, g::HEADPHONES)] {
+        let b = r.cut_left(32.0);
+        let on = call.on(button);
+        let name = match (button, on) {
+            (Button::Mic, false) => tr("Mute in Discord"),
+            (Button::Mic, true) => tr("Unmute in Discord"),
+            (Button::Deafen, false) => tr("Deafen in Discord"),
+            (Button::Deafen, true) => tr("Undeafen in Discord"),
+        };
+        if on {
+            ui.p.fill(b.inset(1.0, 1.0), 12.0, c.bad.alpha(0.16));
+        }
+        ui.p.icon(glyph, b, 15.0, if on { c.bad } else { c.text });
+        if on {
+            let (x, y) = (b.cx(), b.cy());
+            ui.p.line((x - 7.5, y - 7.5), (x + 7.5, y + 7.5), 1.8, c.bad);
+        }
+        let s = ui.spot(b, name, 12.0, Act::Voice(call, button));
+        s.role = Role::Toggle(on);
+        s.tip = Some(name.into());
+        s.alt = Act::Open(What::Quick(Quick::Inputs));
+    }
+}
+
+pub(super) fn fluxer_button(ui: &mut Ui, r: Rect, index: usize) {
+    let name = tr("Fluxer menu · Mute and deafen in voice chat");
+    ui.picture(&IconRef::File(format!("tray:{index}")), r.center(18.0, 18.0));
+    let s = ui.spot(r, name, 12.0, Act::FluxerMenu);
+    s.alt = Act::FluxerMenu;
+    s.tip = Some(name.into());
+}
+
+pub(super) fn inputs_button(ui: &mut Ui, r: Rect, act: Act) {
+    let st = ui.st;
+    let name = tr("Windows microphones");
+    let active = st.mic_active();
+    let muted = st.sound.inputs.iter().any(|i| i.active && i.muted);
+    let status = if muted {
+        ui.c.bad
+    } else if active {
+        ui.c.warn
+    } else {
+        ui.c.dim
+    };
+    ui.p.icon(g::MIC, r, 14.0, status);
+    let mut apps = st.sound.inputs.iter().filter(|i| i.active).flat_map(|i| &i.apps).chain(&st.in_use.microphone).map(|a| st.app_name(a)).collect::<Vec<_>>();
+    apps.sort();
+    apps.dedup();
+    let description = if apps.is_empty() { name.to_string() } else { format!("{name} · {}", apps.join(", ")) };
+    let s = ui.spot(r, name, 12.0, act);
+    s.detail = description.clone();
+    s.tip = Some(description);
+}
+
+fn camera_button(ui: &mut Ui, r: Rect) {
+    let apps = ui.st.in_use.camera.iter().map(|id| ui.st.app_name(id)).collect::<Vec<_>>().join(", ");
+    ui.p.icon(g::CAMERA, r, 15.0, ui.c.good);
+    let spot = ui.spot(r, tr("Camera in use"), 12.0, Act::Url("ms-settings:privacy-webcam".into()));
+    spot.tip = Some(format!("{} · {apps} · {}", tr("Camera in use"), tr("Camera privacy settings")));
+    spot.detail = apps;
+}
+
+fn privacy(f: &mut Flow, st: &State) {
+    let discord = st.discord.filter(|_| st.cfg.bar.call_controls);
+    let mic = st.mic_active() || discord.is_some();
+    let camera = !st.in_use.camera.is_empty();
+    if !mic && !camera {
+        return;
+    }
+    f.gap(6.0);
+    if let Some(call) = discord {
+        f.add(VOICE_WIDTH, |ui, r| voice_controls(ui, r.center(VOICE_WIDTH, 32.0), call));
+        f.gap(4.0);
+    }
+    if let Some(i) = st.fluxer_tray(true) {
+        f.add(32.0, |ui, r| fluxer_button(ui, r.center(32.0, 32.0), i));
+    }
+    if mic {
+        f.add(32.0, |ui, r| inputs_button(ui, r.center(32.0, 32.0), Act::Toggle(What::Quick(Quick::Inputs))));
+    }
+    if camera {
+        f.add(32.0, |ui, r| camera_button(ui, r.center(32.0, 32.0)));
+    }
+    f.gap(6.0);
+}
+
 fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
     let c = f.c;
     let day = Date::of(st.now);
@@ -298,6 +427,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         Island::Apps => return apps(f, st, ctx),
         Island::Tray => return tray(f, st, ctx),
         Island::ShowDesktop => return f.add(H, |ui, r| ui.p.icon(g::SCREEN, r, 18.0, c.text)),
+        Island::Privacy => return privacy(f, st),
         Island::Status => {
             f.gap(6.0);
             let chunk = |f: &mut Flow, label: &str, detail: String, act: Act, draw: &mut dyn FnMut(&mut Flow)| {
@@ -324,14 +454,6 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             }
             let now = format!("{}, {}", if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name }, percent(st.sound.volume));
             chunk(f, tr("Quick settings"), now, Act::Toggle(What::Quick(Quick::Main)), &mut |f| {
-                if !st.in_use.microphone.is_empty() {
-                    f.icon(g::MIC, 13.0, c.warn);
-                    f.gap(7.0);
-                }
-                if !st.in_use.camera.is_empty() {
-                    f.icon(g::CAMERA, 13.0, c.good);
-                    f.gap(7.0);
-                }
                 f.icon(net_glyph(st), 15.0, if st.net.online { c.text } else { c.dim });
                 f.gap(8.0);
                 f.icon(volume_glyph(st), 15.0, if st.sound.muted { c.dim } else { c.text });
@@ -939,6 +1061,287 @@ pub fn code(ui: &mut Ui) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use smooth_core::config::Units;
+
+    #[test]
+    fn fluxer_requires_the_native_tray_owner_and_matches_only_its_own_capture() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        let mut icon = smooth_platform::tray::Icon::default();
+        icon.tip = "Fluxer".into();
+        icon.program = "FakeFluxer.exe".into();
+        icon.image = Some(std::sync::Arc::new(smooth_platform::image::Pixels { w: 1, h: 1, bgra: vec![0; 4] }));
+        st.tray.push(icon);
+        assert_eq!(st.fluxer_tray(false), None);
+        st.tray[0].program = "Fluxer.exe".into();
+        assert_eq!(st.fluxer_tray(false), Some(0));
+        st.in_use.microphone.push("recorder.exe".into());
+        assert_eq!(st.fluxer_tray(true), None);
+        st.in_use.microphone.push(r"C:\Apps\FLUXER.exe".into());
+        assert_eq!(st.fluxer_tray(true), Some(0));
+        st.cfg.bar.call_controls = false;
+        assert_eq!(st.fluxer_tray(false), None);
+    }
+
+    #[test]
+    fn call_controls_are_stable_and_mic_use_alone_does_not_mean_discord() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        let sh = smooth_compose::Gfx::fonts().unwrap();
+        let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
+        let status = |st: &State| size(st, &sh, ctx, Island::Status);
+        let idle = status(&st);
+        let privacy = |st: &State| size(st, &sh, ctx, Island::Privacy);
+        assert_eq!(privacy(&st), (0.0, H));
+        st.sound.inputs.push(smooth_platform::audio::Input { active: true, ..Default::default() });
+        assert!(st.mic_active());
+        let mic = privacy(&st);
+        assert_eq!(mic, (COMPACT, H));
+        st.discord = Some(smooth_platform::voice::Discord { window: 1, pid: 1, muted: false, deafened: false });
+        let call = privacy(&st);
+        assert_eq!(call, (mic.0 + VOICE_WIDTH + 4.0, H));
+        st.discord.as_mut().unwrap().muted = true;
+        st.discord.as_mut().unwrap().deafened = true;
+        assert_eq!(privacy(&st), call);
+        st.sound.inputs[0].active = false;
+        assert_eq!(privacy(&st), call);
+        st.sound.inputs[0].active = true;
+        st.cfg.bar.call_controls = false;
+        assert_eq!(privacy(&st), mic);
+        st.in_use.camera.push("Camera".into());
+        assert_eq!(privacy(&st), (mic.0 + 32.0, H));
+        assert_eq!(status(&st), idle);
+    }
+
+    #[test]
+    fn only_a_live_notification_is_taller_than_the_row() {
+        use std::time::{Duration, Instant};
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        let sh = smooth_compose::Gfx::fonts().unwrap();
+        let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
+        let check = |st: &State, expected| {
+            assert_eq!(st.pill(), expected);
+            for &i in Island::ALL {
+                let h = if i == Island::Pill && expected == Pill::Toast { 62.0 } else { H };
+                assert_eq!(size(st, &sh, ctx, i).1, h, "{i:?}");
+            }
+        };
+        let until = Instant::now() + Duration::from_secs(60);
+        check(&st, Pill::Idle);
+        st.timer = Some(Timer { total: 60, ends: until, paused: None, focus: true });
+        check(&st, Pill::Timer);
+        let note = smooth_platform::notify::Note { id: 1, app: "Mail".into(), aumid: String::new(), title: "Sender".into(), body: "A long message\r\n".repeat(10), at: 0, face: None, link: None };
+        st.toast = Some(Toast { note, until, to: To::Sender });
+        check(&st, Pill::Toast);
+        st.volume_until = Some(until);
+        check(&st, Pill::Volume);
+        st.volume_until = None;
+        st.timer = None;
+        st.toast.as_mut().unwrap().until = Instant::now();
+        check(&st, Pill::Idle);
+    }
+
+    #[test]
+    fn pill_text_has_equal_vertical_margins_and_separate_lines() {
+        let area = rect(12.0, 8.0, 168.0, H);
+        let (first, second) = two_lines(area);
+        assert!(first.y > area.y && first.bottom() <= second.y && second.bottom() < area.bottom());
+        assert_eq!(first.y - area.y, area.bottom() - second.bottom());
+    }
+
+    #[test]
+    fn indicators_distinguish_pins_running_apps_and_attention() {
+        let slot = rect(5.0, 0.0, SLOT, H);
+        for dark in [true, false] {
+            let c = Palette::new(dark, smooth_core::color::rgb(0x5080ff), 0.6);
+            for &style in AppIndicator::ALL {
+                let state = |n, active, alert| indicator(style, &c, slot, c.accent, n, active, alert);
+                let pin = state(0, false, true);
+                assert!(pin.mark.is_none() && pin.backdrop.is_none());
+                let running = state(1, false, false);
+                assert!(running.mark.is_some() || running.backdrop.is_some());
+                let focused = state(1, true, false).mark.unwrap();
+                let group = state(2, false, false).mark.unwrap();
+                assert!(focused.0.w > group.0.w);
+                assert_eq!(state(1, false, true).mark.unwrap().1, c.warn);
+                assert_eq!(focused.0.cx(), slot.cx());
+                assert!(focused.0.bottom() < slot.bottom());
+                assert_eq!(running.backdrop.is_some(), matches!(style, AppIndicator::Glow | AppIndicator::Tile));
+            }
+        }
+    }
+
+    #[test]
+    fn bar_glow_follows_the_palette_without_sampling_the_icon() {
+        use smooth_core::color::rgb;
+        for dark in [false, true] {
+            for accent in [rgb(0xe47550), rgb(0x6291ff)] {
+                let c = Palette::new(dark, accent, 0.6);
+                let ink = indicator_color(AppIndicator::Glow, GlowColor::BarAccent, &c, || panic!("unexpected icon access"));
+                assert_eq!(ink, c.accent);
+                let icon = indicator_color(AppIndicator::Glow, GlowColor::Icon, &c, || Some(rgb(0x24c378)));
+                assert!(icon.g > icon.r && icon.g > icon.b);
+            }
+        }
+    }
+
+    #[test]
+    fn glow_inverts_the_icon_hue_and_keeps_the_other_styles_unchanged() {
+        use smooth_core::color::rgb;
+        let c = Palette::new(true, rgb(0x5080ff), 0.6);
+        let glow = |tint, active| {
+            let ink = indicator_color(AppIndicator::Glow, GlowColor::Inverted, &c, || tint);
+            let back = indicator(AppIndicator::Glow, &c, rect(0.0, 0.0, SLOT, H), ink, 1, active, false).backdrop;
+            let Some(AppBackdrop::Glow(color)) = back else { panic!("missing glow") };
+            color
+        };
+        let cyan = glow(Some(rgb(0xff1410)), false);
+        assert!(cyan.r < cyan.b && cyan.r < cyan.g);
+        assert!(cyan.a < glow(Some(rgb(0xff1410)), true).a);
+        let blue = rgb(0x167aff);
+        let orange = glow(Some(blue), false);
+        assert!(orange.r > orange.g && orange.g > orange.b);
+        assert!(((orange.hsl().0 - blue.hsl().0).abs() - 180.0).abs() < 0.01);
+        let neutral = glow(Some(Color::BLACK), true);
+        assert_eq!(neutral, Color::WHITE);
+        assert!(glow(Some(Color::WHITE), true).luminance() < neutral.luminance());
+        let ink = indicator_color(AppIndicator::Line, GlowColor::Inverted, &c, || Some(blue));
+        let (_, line) = indicator(AppIndicator::Line, &c, rect(0.0, 0.0, SLOT, H), ink, 1, false, false).mark.unwrap();
+        assert!(line.b > line.r);
+        assert_eq!(glow(None, true), c.accent);
+    }
+
+    #[test]
+    fn border_presets_keep_the_original_rim_and_scale_in_both_themes() {
+        for dark in [true, false] {
+            let c = Palette::new(dark, smooth_core::color::rgb(0x5080ff), 0.6);
+            assert_eq!(pill_rim(&c, PillBorder::Classic, BorderStrength::Normal), Some(Rim::classic(&c)));
+            assert!(pill_rim(&c, PillBorder::Gleam, BorderStrength::Normal).unwrap().mirror);
+            assert!(!pill_rim(&c, PillBorder::Pearl, BorderStrength::Normal).unwrap().mirror);
+            for &kind in PillBorder::ALL {
+                let edge = |v| pill_rim(&c, kind, v);
+                if kind == PillBorder::Off {
+                    assert!(BorderStrength::ALL.iter().all(|v| edge(*v).is_none()));
+                    continue;
+                }
+                let [soft, normal, bright] = [BorderStrength::Subtle, BorderStrength::Normal, BorderStrength::Bright].map(|v| edge(v).unwrap());
+                assert!(soft.from.a < normal.from.a && normal.from.a < bright.from.a);
+                assert!(soft.to.a < normal.to.a && normal.to.a < bright.to.a);
+                assert!(bright.from.a <= 1.0 && bright.to.a <= 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn minimal_styles_keep_the_home_button_and_yield_to_activity() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        let sh = smooth_compose::Gfx::fonts().unwrap();
+        let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
+        st.cfg.bar.idle_display = IdleDisplay::Minimal;
+        for &style in MinimalStyle::ALL {
+            st.cfg.bar.minimal_style = style;
+            assert_eq!(size(&st, &sh, ctx, Island::Pill), (64.0, H));
+            assert!(matches!(whole(&st, Island::Pill), Some((_, Act::Toggle(What::Home)))));
+            assert_eq!(animated_idle(&st), style == MinimalStyle::Animated);
+        }
+        st.cfg.bar.minimal_style = MinimalStyle::Animated;
+        st.volume_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
+        assert!(!animated_idle(&st));
+        st.volume_until = None;
+        assert!(animated_idle(&st));
+        for mode in [IdleDisplay::Weather, IdleDisplay::Date] {
+            st.cfg.bar.idle_display = mode;
+            assert!(!animated_idle(&st));
+        }
+    }
+
+    #[test]
+    fn the_whole_idle_symbol_stays_smaller_than_an_app_icon() {
+        use smooth_core::config::Bar;
+        let c = Palette::new(true, smooth_core::color::rgb(0x5080ff), 0.6);
+        let r = rect(0.0, 0.0, 64.0, H);
+        for size in [Bar::ICON_SIZE_MIN, 20.0, 26.0, Bar::ICON_SIZE_MAX] {
+            let limit = (size * 0.70).min(18.0) + 0.01;
+            for s in stars(r, &c, size) {
+                assert!(s.r.x >= r.cx() - limit / 2.0 && s.r.right() <= r.cx() + limit / 2.0);
+                assert!(s.r.y >= r.cy() - limit / 2.0 && s.r.bottom() <= r.cy() + limit / 2.0);
+                assert!(!s.magnify);
+            }
+        }
+    }
+
+    #[test]
+    fn sparkles_fit_compact_layouts_and_loop_without_a_jump() {
+        let c = Palette::new(true, smooth_core::color::rgb(0x5080ff), 0.6);
+        let mut previous = 0.0;
+        for s in stars(rect(0.0, 0.0, COMPACT, H), &c, 26.0) {
+            assert!(s.r.x > 0.0 && s.r.y > 0.0 && s.r.right() < COMPACT && s.r.bottom() < H);
+            let Drawn::Sparkle(_, order) = s.draw else { panic!() };
+            let frames = smooth_compose::parts::sparkle_frames(order);
+            assert_eq!(frames[0], (0.0, 1.0, 1.0));
+            assert_eq!(frames[4], (1.0, 1.0, 1.0));
+            assert!(frames.windows(2).all(|pair| pair[0].0 < pair[1].0));
+            assert!(frames[2].0 > previous && frames[2].1 < 1.0 && frames[2].2 > 0.0);
+            previous = frames[2].0;
+        }
+    }
+
+    #[test]
+    fn idle_forecast_respects_units_and_uses_todays_range_only() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.now = Date::new(2026, 12, 26).at(12 * 60);
+        let day = st.today();
+        assert_eq!(st.pill(), Pill::Idle);
+        assert!(idle_weather(&st).is_none());
+        assert_eq!(detail(&st, Island::Pill), capital(&long_date(day)));
+        st.weather = Some(Weather {
+            temp: 10.0,
+            feels: 5.0,
+            sky: Sky::Cloudy,
+            day: true,
+            wind: 4.0,
+            humidity: 60.0,
+            hours: vec![],
+            days: vec![(day.add(-1), 2.0, 5.0, Sky::Clear), (day, -5.0, 15.0, Sky::Cloudy)],
+        });
+        assert_eq!(forecast_line(&st, idle_weather(&st).unwrap()), "↑ 15°    ↓ -5°");
+        st.cfg.weather.units = Units::Fahrenheit;
+        assert_eq!(forecast_line(&st, idle_weather(&st).unwrap()), "↑ 59°    ↓ 23°");
+        st.now = day.add(1).at(1);
+        assert_eq!(forecast_line(&st, idle_weather(&st).unwrap()), format!("{} 41°", tr("Feels like")));
+        st.cfg.bar.idle_display = IdleDisplay::Date;
+        assert!(idle_weather(&st).is_none());
+        assert_eq!(detail(&st, Island::Pill), capital(&long_date(st.today())));
+        st.cfg.bar.idle_display = IdleDisplay::Minimal;
+        assert!(detail(&st, Island::Pill).is_empty());
+    }
+
+    #[test]
+    fn idle_weather_updates_in_place_and_yields_to_volume() {
+        use crate::views::{topic, topics};
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        let sh = smooth_compose::Gfx::fonts().unwrap();
+        let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
+        let fallback = size(&st, &sh, ctx, Island::Pill);
+        st.weather = Some(Weather { temp: -12.0, feels: -14.0, sky: Sky::Snow, day: false, wind: 4.0, humidity: 60.0, hours: vec![], days: vec![] });
+        assert_eq!(size(&st, &sh, ctx, Island::Pill), fallback);
+        for view in [What::Island(Island::Pill), What::Home] {
+            assert_ne!(topics(&view) & topic::WEATHER, 0);
+        }
+        let idle_status = size(&st, &sh, ctx, Island::Status);
+        st.volume_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+        assert_eq!(st.pill(), Pill::Volume);
+        assert!(size(&st, &sh, ctx, Island::Status).0 > idle_status.0);
+        st.volume_until = None;
+        assert_eq!(st.pill(), Pill::Idle);
+        assert_eq!(size(&st, &sh, ctx, Island::Status), idle_status);
+    }
+
     #[test]
     fn show_desktop_is_a_button_without_a_panel() {
         use super::*;
