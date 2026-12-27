@@ -123,6 +123,7 @@ pub enum Island {
     Wallpaper,
     Tray,
     ShowDesktop,
+    /// The call controls island. Keep its saved name for existing layouts.
     Privacy,
 }
 
@@ -208,6 +209,9 @@ pub struct Bar {
     pub center_apps: bool,
     /// Offer voice controls for supported desktop clients.
     pub call_controls: bool,
+    /// Display activity indicators on the status island. Independent of call controls.
+    pub show_mic_activity: bool,
+    pub show_camera_activity: bool,
     /// Shown only when the pill has no time-sensitive content.
     pub idle_display: IdleDisplay,
     pub minimal_style: MinimalStyle,
@@ -392,6 +396,8 @@ impl Default for Bar {
             edge: Edge::Bottom,
             center_apps: true,
             call_controls: true,
+            show_mic_activity: true,
+            show_camera_activity: true,
             idle_display: IdleDisplay::Weather,
             minimal_style: MinimalStyle::default(),
             pill_border: PillBorder::Classic,
@@ -570,6 +576,10 @@ mod tests {
     fn optional_voice_controls_preserve_existing_layout() {
         let mut c = Config::parse("[bar]\ncenter_apps = false");
         assert!(c.bar.call_controls && !c.bar.center_apps);
+        assert!(c.bar.show_mic_activity && c.bar.show_camera_activity);
+        c.bar.show_mic_activity = false;
+        assert_eq!(Config::parse(&toml::to_string(&c).unwrap()), c);
+        c.bar.show_camera_activity = false;
         c.bar.call_controls = false;
         assert_eq!(Config::parse(&toml::to_string(&c).unwrap()), c);
     }

@@ -66,7 +66,8 @@ pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
         Quick::Main => {
             let sliders = 1.0 + brightness(st, ctx).is_some() as u8 as f32;
             let n = tray(st).len().div_ceil(TRAY_COLS) as f32;
-            PAD * 2.0 + 2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + 2.0 * 66.0 + 8.0 + 12.0 + if n > 0.0 { 28.0 + n * 42.0 + 8.0 } else { 0.0 } + 36.0
+            let calls = if super::bar::call_width(st, true) > 0.0 { 40.0 } else { 0.0 };
+            PAD * 2.0 + 2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + 2.0 * 66.0 + 8.0 + 12.0 + if n > 0.0 { 28.0 + n * 42.0 + 8.0 } else { 0.0 } + calls + 36.0
         }
         Quick::Wifi | Quick::Bluetooth => 440.0,
         Quick::Tray => (PAD * 2.0 + 48.0 + tray(st).len().max(1) as f32 * 46.0).min(500.0),
@@ -241,23 +242,25 @@ fn main(ui: &mut Ui, mut a: Rect) {
         }
         a.cut_top(8.0);
     }
+    let calls = super::bar::call_width(st, true);
+    if calls > 0.0 {
+        let mut row = a.cut_top(40.0).inset(4.0, 4.0);
+        super::bar::draw_calls(ui, row.cut_right(calls), true);
+        let title = tr("Call controls");
+        if ui.p.measure(title, 12.5, 600) + 8.0 <= row.w {
+            ui.text(title, row, 12.5, 600, c.dim);
+        }
+    }
     let mut foot = a.cut_top(36.0);
     ui.icon_button(foot.cut_right(36.0), g::POWER, tr("Power"), Act::Open(What::Menu(Menu::Power)));
     ui.icon_button(foot.cut_right(36.0), g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General)));
     ui.icon_button(foot.cut_right(36.0), g::LOCK, tr("Lock"), Act::Session(Session::Lock));
-    if let Some(call) = st.discord.filter(|_| st.cfg.bar.call_controls) {
-        super::bar::voice_controls(ui, foot.cut_left(96.0).center(96.0, 32.0), call);
-        foot.cut_left(4.0);
-    }
-    if let Some(i) = st.fluxer_tray(false) {
-        super::bar::fluxer_button(ui, foot.cut_left(32.0), i);
-    }
     if let Some(b) = &st.battery {
         ui.p.icon(battery_glyph(b), foot.cut_left(24.0), 18.0, c.text);
         foot.cut_left(6.0);
         let left = b.minutes.map(|m| format!(" · {}", smooth_core::i18n::span(m as i64 * 60))).unwrap_or_default();
         ui.text(&(smooth_core::i18n::percent(b.percent) + &left), foot, 12.5, 400, c.dim);
-    } else if let Some(m) = st.in_use.microphone.first().filter(|_| st.discord.is_none()) {
+    } else if let Some(m) = st.in_use.microphone.first().filter(|_| st.cfg.bar.show_mic_activity && st.discord.is_none()) {
         ui.p.icon(g::MIC, foot.cut_left(20.0), 14.0, c.warn);
         foot.cut_left(6.0);
         ui.text(&tr("{} is listening").replace("{}", &st.app_name(m)), foot, 12.5, 400, c.dim);

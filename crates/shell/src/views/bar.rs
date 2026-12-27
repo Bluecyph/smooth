@@ -1,4 +1,5 @@
 //! The bar: the islands and the pill at rest.
+use crate::communications::{shortcuts, Client, Target};
 use crate::state::*;
 use crate::ui::*;
 use smooth_compose::glass::Rim;
@@ -112,19 +113,36 @@ pub fn draw(ui: &mut Ui, i: Island) {
             Island::Pill if st.pill() == Pill::Idle && st.cfg.bar.idle_display == IdleDisplay::Minimal => return minimal(ui, a),
             Island::Pill => return ui.p.icon(g::BELL, a, 18.0, c.accent),
             Island::Status => {
-                ui.p.icon(net_glyph(st), a, 17.0, c.text);
-                ui.spot(a, tr("Quick settings"), a.h / 2.0, Act::Toggle(What::Quick(Quick::Main))).alt = Act::Open(What::Menu(Menu::Bar));
+                let (mic, cam) = st.activity_icons();
+                let mut r = a.inset(3.0, 0.0);
+                if !mic && !cam {
+                    ui.p.icon(net_glyph(st), r, 17.0, c.text);
+                }
+                if mic {
+                    let w = if cam { r.w * 0.5 } else { r.w };
+                    ui.p.icon(g::MIC, r.cut_left(w), 14.0, mic_color(ui));
+                }
+                if cam {
+                    ui.p.icon(g::CAMERA, r, 15.0, c.good);
+                }
+                let s = ui.spot(a, tr("Quick settings"), a.h / 2.0, Act::Toggle(What::Quick(Quick::Main)));
+                s.alt = Act::Open(What::Menu(Menu::Bar));
+                if mic || cam {
+                    s.detail = [mic.then(|| tr("Microphone in use")), cam.then(|| tr("Camera in use"))].into_iter().flatten().collect::<Vec<_>>().join(", ");
+                    s.tip = Some(s.detail.clone());
+                }
                 return;
             }
             Island::Privacy => {
-                let mut r = a;
-                let mic = st.mic_active() || st.discord.is_some();
-                if !st.in_use.camera.is_empty() {
-                    let w = if mic { r.w * 0.5 } else { r.w };
-                    camera_button(ui, r.cut_right(w));
-                }
-                if mic {
-                    inputs_button(ui, r, Act::Toggle(What::Quick(Quick::Inputs)));
+                // A single shortcut fits in full. On a narrow screen keep
+                // every control reachable from one Quick settings button.
+                if call_width(st, false) <= 32.0 {
+                    draw_calls(ui, a.center(32.0, 32.0), false);
+                } else {
+                    ui.p.icon(g::HEADPHONES, a, 17.0, c.accent);
+                    let s = ui.spot(a, tr("Call controls"), a.h / 2.0, Act::Toggle(What::Quick(Quick::Main)));
+                    s.tip = Some(tr("Call controls").into());
+                    s.alt = Act::Open(What::Menu(Menu::Bar));
                 }
                 return;
             }
@@ -362,7 +380,7 @@ fn tray(f: &mut Flow, st: &State, ctx: Ctx) {
 const VOICE_WIDTH: f32 = 96.0;
 
 /// Shared with Quick settings, including when only a compact status button fits.
-pub(super) fn voice_controls(ui: &mut Ui, mut r: Rect, call: smooth_platform::voice::Discord) {
+fn voice_controls(ui: &mut Ui, mut r: Rect, call: smooth_platform::voice::Discord) {
     use smooth_platform::voice::Button;
     let (st, c) = (ui.st, ui.c);
     ui.p.fill(r, 14.0, c.accent.alpha(0.13));
@@ -400,27 +418,78 @@ pub(super) fn voice_controls(ui: &mut Ui, mut r: Rect, call: smooth_platform::vo
     }
 }
 
-pub(super) fn fluxer_button(ui: &mut Ui, r: Rect, index: usize) {
-    let name = tr("Fluxer menu · Mute and deafen in voice chat");
-    ui.picture(&IconRef::File(format!("tray:{index}")), r.center(18.0, 18.0));
-    let s = ui.spot(r, name, 12.0, Act::FluxerMenu);
-    s.alt = Act::FluxerMenu;
-    s.tip = Some(name.into());
+fn client_button(ui: &mut Ui, r: Rect, client: Client, target: Target, quick: bool) {
+    let st = ui.st;
+    let (key, tip) = match target {
+        Target::Tray(i) => {
+            let tip = if client == Client::Fluxer { tr("Fluxer menu · Mute and deafen in voice chat").into() } else { format!("{} · {}", client.name(), tr("Menu")) };
+            (Some(format!("tray:{i}")), tip)
+        }
+        Target::Window(h, _) => {
+            let key = st.owner.get(&h).cloned().or_else(|| st.wins.iter().find(|w| w.hwnd == h && !w.exe.is_empty()).map(|w| w.exe.clone()));
+            (key, format!("{} · {}", client.name(), tr("Open")))
+        }
+    };
+    let icon = r.center(18.0, 18.0);
+    if let Some(image) = key.and_then(|k| st.icon(&k)) {
+        ui.p.image_fit(&image, icon, 1.0);
+    } else {
+        let label = match client {
+            Client::Teams => "T",
+            Client::TeamSpeak => "TS",
+            Client::Zoom => "Z",
+            Client::Webex => "W",
+            Client::Fluxer => "F",
+        };
+        ui.center(label, r, 12.0, 600, ui.c.text);
+    }
+    let act = Act::Communication(client, target, quick);
+    let s = ui.spot(r, &tip, 12.0, act.clone());
+    s.alt = act;
+    s.tip = Some(tip);
+}
+
+pub(super) fn call_width(st: &State, quick: bool) -> f32 {
+    let count = shortcuts(st, quick).count();
+    let discord = st.cfg.bar.call_controls && st.discord.is_some();
+    let gap = if discord && count > 0 { 4.0 } else { 0.0 };
+    gap + count as f32 * 32.0 + if discord { VOICE_WIDTH } else { 0.0 }
+}
+
+pub(super) fn draw_calls(ui: &mut Ui, mut r: Rect, quick: bool) {
+    let st = ui.st;
+    if let Some(call) = st.discord.filter(|_| st.cfg.bar.call_controls) {
+        voice_controls(ui, r.cut_left(VOICE_WIDTH), call);
+        if r.w > 0.0 {
+            r.cut_left(4.0);
+        }
+    }
+    for (client, target) in shortcuts(st, quick) {
+        client_button(ui, r.cut_left(32.0), client, target, quick);
+    }
+}
+
+fn mic_color(ui: &Ui) -> Color {
+    if !ui.st.cfg.bar.show_mic_activity {
+        ui.c.dim
+    } else if ui.st.sound.inputs.iter().any(|i| i.active && i.muted) {
+        ui.c.bad
+    } else if ui.st.mic_active() {
+        ui.c.warn
+    } else {
+        ui.c.dim
+    }
 }
 
 pub(super) fn inputs_button(ui: &mut Ui, r: Rect, act: Act) {
     let st = ui.st;
     let name = tr("Windows microphones");
-    let active = st.mic_active();
-    let muted = st.sound.inputs.iter().any(|i| i.active && i.muted);
-    let status = if muted {
-        ui.c.bad
-    } else if active {
-        ui.c.warn
-    } else {
-        ui.c.dim
-    };
-    ui.p.icon(g::MIC, r, 14.0, status);
+    ui.p.icon(g::MIC, r, 14.0, mic_color(ui));
+    if !st.cfg.bar.show_mic_activity {
+        // Leave manual device settings available without an activity readout.
+        ui.spot(r, name, 12.0, act).tip = Some(name.into());
+        return;
+    }
     let mut apps = st.sound.inputs.iter().filter(|i| i.active).flat_map(|i| &i.apps).chain(&st.in_use.microphone).map(|a| st.app_name(a)).collect::<Vec<_>>();
     apps.sort();
     apps.dedup();
@@ -438,28 +507,14 @@ fn camera_button(ui: &mut Ui, r: Rect) {
     spot.detail = apps;
 }
 
-fn privacy(f: &mut Flow, st: &State) {
-    let discord = st.discord.filter(|_| st.cfg.bar.call_controls);
-    let mic = st.mic_active() || discord.is_some();
-    let camera = !st.in_use.camera.is_empty();
-    if !mic && !camera {
-        return;
-    }
-    f.gap(6.0);
-    if let Some(call) = discord {
-        f.add(VOICE_WIDTH, |ui, r| voice_controls(ui, r.center(VOICE_WIDTH, 32.0), call));
-        f.gap(4.0);
-    }
-    if let Some(i) = st.fluxer_tray(true) {
-        f.add(32.0, |ui, r| fluxer_button(ui, r.center(32.0, 32.0), i));
-    }
+fn activity(f: &mut Flow, st: &State) {
+    let (mic, camera) = st.activity_icons();
     if mic {
-        f.add(32.0, |ui, r| inputs_button(ui, r.center(32.0, 32.0), Act::Toggle(What::Quick(Quick::Inputs))));
+        f.add(26.0, |ui, r| inputs_button(ui, r.center(26.0, 32.0), Act::Toggle(What::Quick(Quick::Inputs))));
     }
     if camera {
-        f.add(32.0, |ui, r| camera_button(ui, r.center(32.0, 32.0)));
+        f.add(26.0, |ui, r| camera_button(ui, r.center(26.0, 32.0)));
     }
-    f.gap(6.0);
 }
 
 fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
@@ -471,7 +526,13 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         Island::Tray => return tray(f, st, ctx),
         Island::Ai => return ai_limits(f, st),
         Island::ShowDesktop => return f.add(H, |ui, r| ui.p.icon(g::SCREEN, r, 18.0, c.text)),
-        Island::Privacy => return privacy(f, st),
+        Island::Privacy => {
+            let w = call_width(st, false);
+            if w > 0.0 {
+                f.add(w + 12.0, |ui, r| draw_calls(ui, r.center(w, 32.0), false));
+            }
+            return;
+        }
         Island::Status => {
             f.gap(6.0);
             let chunk = |f: &mut Flow, label: &str, detail: String, act: Act, draw: &mut dyn FnMut(&mut Flow)| {
@@ -496,6 +557,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     f.text(&degrees(st, w.temp), 13.0, 600, c.text);
                 });
             }
+            activity(f, st);
             let now = format!("{}, {}", if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name }, percent(st.sound.volume));
             chunk(f, tr("Quick settings"), now, Act::Toggle(What::Quick(Quick::Main)), &mut |f| {
                 f.icon(net_glyph(st), 15.0, if st.net.online { c.text } else { c.dim });
@@ -1095,15 +1157,16 @@ mod tests {
         icon.program = "FakeFluxer.exe".into();
         icon.image = Some(std::sync::Arc::new(smooth_platform::image::Pixels { w: 1, h: 1, bgra: vec![0; 4] }));
         st.tray.push(icon);
-        assert_eq!(st.fluxer_tray(false), None);
+        assert_eq!(Client::Fluxer.shortcut(&st, true), None);
         st.tray[0].program = "Fluxer.exe".into();
-        assert_eq!(st.fluxer_tray(false), Some(0));
+        assert_eq!(Client::Fluxer.shortcut(&st, true), Some(Target::Tray(0)));
         st.in_use.microphone.push("recorder.exe".into());
-        assert_eq!(st.fluxer_tray(true), None);
+        assert_eq!(Client::Fluxer.shortcut(&st, false), None);
         st.in_use.microphone.push(r"C:\Apps\FLUXER.exe".into());
-        assert_eq!(st.fluxer_tray(true), Some(0));
+        assert_eq!(Client::Fluxer.shortcut(&st, false), Some(Target::Tray(0)));
+        assert_eq!(call_width(&st, false), 32.0);
         st.cfg.bar.call_controls = false;
-        assert_eq!(st.fluxer_tray(false), None);
+        assert_eq!(Client::Fluxer.shortcut(&st, true), None);
     }
 
     #[test]
@@ -1118,22 +1181,33 @@ mod tests {
         assert_eq!(privacy(&st), (0.0, H));
         st.sound.inputs.push(smooth_platform::audio::Input { active: true, ..Default::default() });
         assert!(st.mic_active());
-        let mic = privacy(&st);
-        assert_eq!(mic, (COMPACT, H));
+        assert_eq!(privacy(&st), (0.0, H));
+        assert_eq!(status(&st), (idle.0 + 26.0, H));
         st.discord = Some(smooth_platform::voice::Discord { window: 1, pid: 1, muted: false, deafened: false });
         let call = privacy(&st);
-        assert_eq!(call, (mic.0 + VOICE_WIDTH + 4.0, H));
+        assert_eq!(call, (VOICE_WIDTH + 12.0, H));
         st.discord.as_mut().unwrap().muted = true;
         st.discord.as_mut().unwrap().deafened = true;
         assert_eq!(privacy(&st), call);
         st.sound.inputs[0].active = false;
         assert_eq!(privacy(&st), call);
-        st.sound.inputs[0].active = true;
-        st.cfg.bar.call_controls = false;
-        assert_eq!(privacy(&st), mic);
-        st.in_use.camera.push("Camera".into());
-        assert_eq!(privacy(&st), (mic.0 + 32.0, H));
         assert_eq!(status(&st), idle);
+        st.in_use.camera.push("Camera".into());
+        assert_eq!(st.activity_icons(), (false, true));
+        assert_eq!(status(&st), (idle.0 + 26.0, H));
+        st.sound.inputs[0].active = true;
+        assert_eq!(st.activity_icons(), (true, true));
+        assert_eq!(status(&st), (idle.0 + 52.0, H));
+        st.cfg.bar.show_camera_activity = false;
+        assert_eq!(st.activity_icons(), (true, false));
+        st.cfg.bar.show_mic_activity = false;
+        assert_eq!(status(&st), idle);
+        assert_eq!(privacy(&st), call);
+        st.cfg.bar.call_controls = false;
+        st.cfg.bar.show_camera_activity = true;
+        assert_eq!(privacy(&st), (0.0, H));
+        assert_eq!(st.activity_icons(), (false, true));
+        assert_eq!(status(&st), (idle.0 + 26.0, H));
     }
 
     #[test]
@@ -1362,6 +1436,56 @@ mod tests {
         st.volume_until = None;
         assert_eq!(st.pill(), Pill::Idle);
         assert_eq!(size(&st, &sh, ctx, Island::Status), idle_status);
+    }
+
+    #[test]
+    fn device_and_call_targets_are_separate_even_with_concurrent_apps() {
+        use smooth_platform::{voice, wins};
+        use windows::Win32::System::WinRT::*;
+        let _guard = crate::GRAPHICS_TEST.lock().unwrap();
+        let queue = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+        let _queue = unsafe { CreateDispatcherQueueController(queue) }.unwrap();
+        let gfx = smooth_compose::Gfx::new().unwrap();
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        let ctx = Ctx { compact_gap: false, apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
+        let show = |st: &State, which, compact| {
+            let w = if compact { COMPACT } else { size(st, &gfx.shared, ctx, which).0 };
+            let mut spots = vec![];
+            gfx.offscreen(w as u32, H as u32, 1.0, |p| {
+                let mut ui = Ui::new(p, st, ctx);
+                draw(&mut ui, which);
+                spots = ui.out.spots;
+            })
+            .unwrap();
+            assert!(spots.iter().all(|s| s.r.x >= 0.0 && s.r.right() <= w));
+            assert!(spots.windows(2).all(|a| a[0].r.right() <= a[1].r.x));
+            spots
+        };
+        st.in_use.microphone.extend(["ms-teams.exe".into(), "Teamspeak.exe".into()]);
+        st.in_use.camera.push("Camera.exe".into());
+        st.discord = Some(voice::Discord { window: 1, pid: 1, muted: false, deafened: true });
+        for (hwnd, exe) in [(2, "ms-teams.exe"), (3, "TeamSpeak.exe")] {
+            st.wins.push(wins::Win { hwnd, pid: 42, exe: exe.into(), aumid: String::new(), title: String::new(), minimized: true, monitor: 0 });
+        }
+        let devices = show(&st, Island::Status, false);
+        assert!(matches!(devices[0].act, Act::Toggle(What::Quick(Quick::Inputs))));
+        assert!(matches!(&devices[1].act, Act::Url(u) if u == "ms-settings:privacy-webcam"));
+        assert!(matches!(devices[2].act, Act::Toggle(What::Quick(Quick::Main))));
+        let controls = show(&st, Island::Privacy, false);
+        assert_eq!(controls.len(), 5);
+        assert!(matches!(controls[0].act, Act::ShowDiscord));
+        assert!(matches!(controls[1].act, Act::Voice(_, voice::Button::Mic)));
+        assert!(matches!(controls[2].act, Act::Voice(_, voice::Button::Deafen)));
+        assert!(matches!(controls[3].act, Act::Communication(Client::Teams, Target::Window(2, 42), false)));
+        assert!(matches!(controls[4].act, Act::Communication(Client::TeamSpeak, Target::Window(3, 42), false)));
+        assert!(matches!(show(&st, Island::Privacy, true)[0].act, Act::Toggle(What::Quick(Quick::Main))));
+        assert!(show(&st, Island::Status, true)[0].detail.contains(tr("Camera in use")));
+        st.cfg.bar.show_camera_activity = false;
+        st.cfg.bar.show_mic_activity = false;
+        assert_eq!(show(&st, Island::Privacy, false).len(), 5);
+        assert_eq!(show(&st, Island::Status, false).len(), devices.len() - 2);
+        assert!(show(&st, Island::Status, true)[0].detail.is_empty());
     }
 
     #[test]

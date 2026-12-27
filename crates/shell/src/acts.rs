@@ -48,9 +48,6 @@ impl App {
             }
             // It must not take the keyboard from whatever the screenshot is for.
             Act::Open(What::Shot) => self.open_soft(What::Shot, at.monitor, at.from),
-            Act::Open(w @ What::Quick(Quick::Inputs)) if at.slot == Slot::Bar(smooth_core::config::Island::Privacy) => {
-                self.show_panel(Panel::from_button(w, at.monitor, at.slot, at.from));
-            }
             Act::Open(w) => {
                 let from = matches!(w, What::Windows(_)).then_some(at.from);
                 self.open(w, Some(at.monitor), from)
@@ -363,13 +360,23 @@ impl App {
                     wins::activate(call.window);
                 }
             }
-            Act::FluxerMenu => {
-                if !self.run.hands_off {
-                    if let Some(i) = self.st.fluxer_tray(false) {
-                        if util::process_path(tray::owner_pid(&self.st.tray[i])).is_some_and(|p| util::file_stem(&p).eq_ignore_ascii_case("Fluxer")) {
+            Act::Communication(client, target, quick) => {
+                use crate::communications::Target;
+                if self.run.hands_off || client.shortcut(&self.st, quick) != Some(target) {
+                    return;
+                }
+                match target {
+                    Target::Tray(i) => {
+                        let icon = &self.st.tray[i];
+                        if util::process_path(tray::owner_pid(icon)).is_some_and(|p| client.owns(&p)) {
                             self.tray_icon(i, at, tray::Click::Right);
                         }
                     }
+                    Target::Window(h, pid) if wins::pid(util::hwnd(h)) == pid => {
+                        self.close(false);
+                        wins::activate(h);
+                    }
+                    _ => {}
                 }
             }
             Act::MuteApp(exe, on) => {
