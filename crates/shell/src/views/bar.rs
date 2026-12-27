@@ -13,6 +13,7 @@ use smooth_core::{rect, Rect};
 
 pub const H: f32 = 40.0;
 pub const PILL_H: f32 = 46.0;
+pub const APP_PAD: f32 = 5.0;
 pub const SLOT: f32 = 42.0;
 /// The sprite of the mark, among those of the apps.
 const START: &str = "start:";
@@ -459,7 +460,7 @@ pub fn level_color(c: &Palette, level: u8) -> Color {
 fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
     let c = f.c;
     let icon = st.cfg.bar.icon_size;
-    f.gap(5.0);
+    f.gap(APP_PAD);
     f.add(SLOT, |ui, r| {
         let a = r.center(36.0, 32.0);
         ui.out.sprites.push(Sprite { key: START.into(), r: a.center(icon, icon), draw: Drawn::Mark, magnify: true });
@@ -469,7 +470,19 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
     });
     let tasks = st.tasks_on(ctx.monitor);
     let n = tasks.len().min(ctx.apps);
-    for t in &tasks[..n] {
+    let gap = st.pin_gap_on(ctx.monitor).map(|i| i.min(n));
+    for i in 0..=n {
+        if gap == Some(i) && ctx.compact_gap {
+            f.add(0.0, |ui, r| ui.p.fill(r.center(3.0, 22.0), 1.5, c.accent));
+        } else if gap == Some(i) {
+            f.add(SLOT, |ui, r| {
+                let tile = r.center(34.0, 32.0);
+                ui.p.fill(tile, 10.0, c.accent.alpha(0.17));
+                ui.p.stroke(tile, 10.0, 1.0, c.accent.alpha(0.72));
+                ui.p.icon(g::ADD, tile, 17.0, c.accent);
+            });
+        }
+        let Some(t) = tasks[..n].get(i) else { break };
         f.add(SLOT, |ui, r| {
             let name = st.app_name(&t.id);
             let on = t.windows.contains(&st.active);
@@ -513,7 +526,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             ui.spot(r.center(36.0, 32.0), tr("More apps"), 11.0, Act::Toggle(What::Widget(Island::Apps)));
         });
     }
-    f.gap(5.0);
+    f.gap(APP_PAD);
 }
 
 /// What an agent is up to.

@@ -364,6 +364,8 @@ pub struct State {
     pub attention: HashSet<isize>,
     pub tasks: Vec<Task>,
     pub order: Vec<String>,
+    /// Display and insertion point while dragging a shortcut over the bar.
+    pub pin_gap: Option<(isize, usize)>,
     pub taskbar_pins: Vec<String>,
     /// The same pins as Windows keeps them.
     pub shortcuts: Vec<smooth_core::tasks::Shortcut>,
@@ -456,6 +458,7 @@ impl State {
             agents: None,
             tasks: vec![],
             order: vec![],
+            pin_gap: None,
             taskbar_pins: vec![],
             shortcuts: vec![],
             icons: Default::default(),
@@ -568,6 +571,12 @@ impl State {
     }
     pub fn app(&self, id: &str) -> Option<&os::apps::App> {
         self.apps.iter().find(|a| a.id == id)
+    }
+    pub fn pin_hidden_on(&self, monitor: isize) -> bool {
+        monitor != self.main && self.own_only(monitor)
+    }
+    pub fn pin_gap_on(&self, monitor: isize) -> Option<usize> {
+        self.pin_gap.filter(|(m, _)| *m == monitor).map(|(_, i)| i)
     }
     pub fn pins(&self) -> &[String] {
         self.cfg.bar.pins.as_deref().unwrap_or(&self.taskbar_pins)

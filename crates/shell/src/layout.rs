@@ -16,6 +16,8 @@ pub const STRIP: f32 = bar::PILL_H + MARGIN * 2.0 - 4.0;
 /// Places in units of the interface, on a screen of `w`×`h` such units. Fills in `ctx.apps`.
 /// `grown`: an island that has turned into a panel of that size; the others make room for it.
 pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f32, f32))>) -> Vec<(Island, Rect)> {
+    // Prefer a narrow insertion line if even the existing apps cannot fit.
+    ctx.compact_gap = st.pin_gap_on(ctx.monitor).is_some();
     let order = &st.cfg.bar.order;
     let mid = order.iter().position(|i| *i == Island::Pill).unwrap_or(0);
     let mut items: Vec<_> = order.iter().map(|i| Item { kind: *i, w: if *i == Island::Apps { 0.0 } else { bar::size(st, sh, *ctx, *i).0 } }).collect();
@@ -28,6 +30,8 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         let (least, room) = (10.0 + bar::SLOT, ctx.w - MARGIN * 2.0 - others);
         ctx.apps = fit_apps(n, bar::SLOT, least, room);
         if ctx.apps >= n.min(4) && room >= least {
+            let buttons = ctx.apps + usize::from(ctx.apps < n);
+            ctx.compact_gap &= room < 2.0 * bar::APP_PAD + (buttons + 2) as f32 * bar::SLOT;
             break;
         }
         // Too tight: apps matter more than the widgets, and those furthest from the pill go first.
@@ -113,10 +117,34 @@ mod tests {
     use smooth_compose::Gfx;
     fn screen(w: f32, h: f32) -> (Ctx, State) {
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
-        (Ctx { apps: 0, monitor: 0, w, h }, State::new(Default::default(), look))
+        (Ctx { compact_gap: false, apps: 0, monitor: 0, w, h }, State::new(Default::default(), look))
     }
     fn shared() -> Shared {
         Gfx::fonts().unwrap()
+    }
+    #[test]
+    fn drag_opens_one_slot_only_on_its_display_and_never_displaces_apps() {
+        let sh = shared();
+        let (mut ctx, mut st) = screen(2560.0, 1440.0);
+        st.tasks = (0..5).map(|i| smooth_core::tasks::Task { id: i.to_string(), pinned: true, windows: vec![] }).collect();
+        let row = |st: &State, ctx: &mut Ctx| islands(st, &sh, ctx, None).into_iter().find(|(i, _)| *i == Island::Apps).unwrap().1;
+        let original = row(&st, &mut ctx);
+        st.pin_gap = Some((1, 2));
+        assert_eq!(original, row(&st, &mut ctx));
+        st.pin_gap = Some((0, 2));
+        let wide = row(&st, &mut ctx);
+        assert_eq!(wide.w, original.w + bar::SLOT);
+        assert_eq!(wide.cx(), original.cx());
+        assert_eq!(ctx.apps, 5);
+        st.pin_gap = None;
+        assert_eq!(original, row(&st, &mut ctx));
+        st.tasks.resize(90, Default::default());
+        let full = row(&st, &mut ctx);
+        let n = ctx.apps;
+        st.pin_gap = Some((0, n));
+        assert_eq!(full, row(&st, &mut ctx));
+        assert!(ctx.compact_gap);
+        assert_eq!(n, ctx.apps);
     }
     #[test]
     fn tray_only_takes_space_for_visible_pins() {

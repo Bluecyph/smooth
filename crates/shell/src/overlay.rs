@@ -135,6 +135,7 @@ pub struct Overlay {
     pub show: isize,
     pub input: isize,
     pub input_bounds: (i32, i32, i32, i32),
+    drop_areas: Rc<std::cell::Cell<crate::drop::Areas>>,
     gfx: Rc<Gfx>,
     _target: DesktopWindowTarget,
     /// The islands, and what opens above them.
@@ -199,12 +200,13 @@ impl Overlay {
         root.Children()?.InsertAtTop(&bars)?;
         root.Children()?.InsertAtTop(&panels)?;
         let o = Overlay {
-            ctx: Ctx { apps: 0, monitor: m.id, w: m.w as f32 / scale, h: m.h as f32 / scale },
+            ctx: Ctx { compact_gap: false, apps: 0, monitor: m.id, w: m.w as f32 / scale, h: m.h as f32 / scale },
             m: m.clone(),
             scale,
             show,
             input,
             input_bounds: (0, 0, 1, 1),
+            drop_areas: crate::drop::accept(input),
             gfx: gfx.clone(),
             _target: target,
             bars,
@@ -587,9 +589,25 @@ impl Overlay {
         [&self.sheet, &self.pop, &self.cargo].into_iter().flatten().flat_map(|s| s.page.out.thumbs.iter().map(move |(h, r)| (*h, px(r.offset(s.rect.x, s.rect.y), k)))).collect()
     }
 
+    pub fn drag_areas(&self) -> crate::drop::Areas {
+        self.drop_areas.get()
+    }
+
     /// Take clicks exactly where there is glass.
     fn mask(&mut self, st: &State) {
         let k = self.scale;
+        let apps = self.surface(Slot::Bar(Island::Apps)).filter(|s| self.side.shows(Island::Apps) && matches!(s.what, What::Island(Island::Apps))).map(|s| s.rect);
+        let previews = self.pop.as_ref().filter(|s| matches!(s.what, What::Windows(_) | What::Widget(Island::Apps)));
+        self.drop_areas.set(crate::drop::Areas {
+            origin: (self.m.x, self.m.y),
+            apps: apps.map(|r| px(r, k)),
+            edge: apps.map(|r| px(self.to_the_edge(st, Island::Apps, r), k)),
+            previews: previews.map(|s| px(s.rect, k)),
+            covers: [&self.pop, &self.sheet, &self.menu].map(|s| s.as_ref().map(|s| px(s.rect, k))),
+            scale: k,
+            visible: self.ctx.apps,
+            expanded: st.pin_gap_on(self.m.id).filter(|_| !self.ctx.compact_gap).map(|i| i.min(self.ctx.apps)),
+        });
         let mut v: Vec<_> = vec![];
         if self.side != Side::Here && !self.kept_off {
             // A thread at the edge brings the bar back.
@@ -809,7 +827,7 @@ impl Overlay {
         let (x, y, r) = (at.0 - self.m.x, at.1 - self.m.y, (w.max(h) * self.scale) as i32 + 40);
         x > -r && x < self.m.w + r && y > -r && y < self.m.h + r
     }
-    /// Something of the stash hangs on the pointer. Screens next to each other show their part of it.
+    /// A Start icon or stash item follows the pointer across displays.
     pub fn hold(&mut self, motion: Motion, b: &Bitmap, size: (f32, f32), at: (i32, i32), lean: f32) -> Result<()> {
         let k = self.scale;
         if self.held.is_none() {
