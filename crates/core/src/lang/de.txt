@@ -552,3 +552,7 @@ km/h = km/h
 10 s = 10 s
 20 s = 20 s
 Auto = Auto
+Windows taskbar settings = Windows-Taskleisteneinstellungen
+Task view = Taskansicht
+Show or restore desktop = Desktop ein- oder ausblenden
+Release any modifier keys and try again = Lass alle Zusatztasten los und versuche es erneut

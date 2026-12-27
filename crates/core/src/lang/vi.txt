@@ -555,3 +555,7 @@ km/h = km/h
 10 s = 10 giây
 20 s = 20 giây
 Auto = Tự động
+Windows taskbar settings = Cài đặt thanh tác vụ Windows
+Task view = Chế độ xem tác vụ
+Show or restore desktop = Hiện màn hình nền hoặc khôi phục các cửa sổ
+Release any modifier keys and try again = Thả các phím bổ trợ rồi thử lại

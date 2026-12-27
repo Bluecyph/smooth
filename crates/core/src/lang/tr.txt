@@ -554,3 +554,7 @@ km/h = km/h
 10 s = 10 sn
 20 s = 20 sn
 Auto = Otomatik
+Windows taskbar settings = Windows görev çubuğu ayarları
+Task view = Görev görünümü
+Show or restore desktop = Masaüstünü göster veya pencereleri geri yükle
+Release any modifier keys and try again = Değiştirici tuşları bırakıp tekrar dene

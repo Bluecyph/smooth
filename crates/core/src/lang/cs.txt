@@ -552,3 +552,7 @@ km/h = km/h
 10 s = 10 s
 20 s = 20 s
 Auto = Auto
+Windows taskbar settings = Nastavení hlavního panelu Windows
+Task view = Zobrazení úloh
+Show or restore desktop = Zobrazit plochu nebo obnovit okna
+Release any modifier keys and try again = Uvolněte modifikační klávesy a zkuste to znovu

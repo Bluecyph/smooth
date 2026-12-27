@@ -7,6 +7,7 @@ use smooth_core::i18n::tr;
 use smooth_core::rect;
 use smooth_core::removal::{self, Remove};
 use smooth_core::stash::StashKind;
+use smooth_platform::keys::WindowsShortcut;
 
 struct Item {
     glyph: char,
@@ -94,7 +95,10 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             v.extend([
                 i(g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General))),
                 i(g::APPS, tr("What is on the bar"), Act::Open(What::Settings(Page::Bar))),
+                i(g::SETTINGS, tr("Windows taskbar settings"), Act::Url("ms-settings:taskbar".into())),
                 None,
+                i(g::WINDOW, tr("Task view"), Act::Shortcut(WindowsShortcut::TaskView)),
+                i(g::SCREEN, tr("Show or restore desktop"), Act::Shortcut(WindowsShortcut::Desktop)),
                 i(g::SPEED, tr("Task Manager"), Act::Url("taskmgr.exe".into())),
                 i(g::RESTART, tr("Restart Explorer"), Act::RestartExplorer),
                 None,

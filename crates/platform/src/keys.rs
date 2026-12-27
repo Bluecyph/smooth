@@ -327,6 +327,40 @@ fn mask_key() -> bool {
 fn press(v: VIRTUAL_KEY, up: bool) -> INPUT {
     INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: v, dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() }, dwExtraInfo: OURS, ..Default::default() } } }
 }
+
+#[derive(Clone, Copy)]
+pub enum WindowsShortcut {
+    Start,
+    TaskView,
+    Desktop,
+}
+
+impl WindowsShortcut {
+    fn keys(self) -> &'static [VIRTUAL_KEY] {
+        match self {
+            Self::Start => &[VK_LWIN],
+            Self::TaskView => &[VK_LWIN, VK_TAB],
+            Self::Desktop => &[VK_LWIN, VK_D],
+        }
+    }
+
+    /// Leave the user's keys alone and tag our own so the hook passes them straight to Windows.
+    pub fn send(self) -> bool {
+        let keys = self.keys();
+        if keys.iter().chain(&[VK_RWIN, VK_SHIFT, VK_CONTROL, VK_MENU]).any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0) {
+            return false;
+        }
+        let input: Vec<_> = keys.iter().map(|&k| press(k, false)).chain(keys.iter().rev().map(|&k| press(k, true))).collect();
+        let sent = unsafe { SendInput(&input, size_of::<INPUT>() as i32) } as usize;
+        if sent > 0 && sent < input.len() {
+            // A partial send can leave our Win key down. Only release keys we pressed.
+            let remaining = &input[sent.max(input.len() - sent)..];
+            unsafe { SendInput(remaining, size_of::<INPUT>() as i32) };
+        }
+        sent == input.len()
+    }
+}
+
 /// Press Ctrl+V for the user.
 pub fn paste() {
     unsafe {
@@ -345,14 +379,15 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             if k.dwExtraInfo != OURS {
                 let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let injected = k.flags.contains(LLKHF_INJECTED);
+                let alt_tab = ALT_TAB.load(Relaxed);
                 let on = On {
                     win_only: WIN_ONLY.load(Relaxed),
                     win: WIN.load(Relaxed),
-                    alt_tab: ALT_TAB.load(Relaxed),
+                    alt_tab,
                     volume: VOLUME.load(Relaxed),
                     clips: CLIPS.load(Relaxed),
                     notes: NOTES.load(Relaxed),
-                    switching: SWITCHING.load(Relaxed),
+                    switching: alt_tab && SWITCHING.load(Relaxed),
                     // Tried out before it matters: once Windows has seen Win it is too late.
                     deaf: down && matches!(VIRTUAL_KEY(k.vkCode as u16), VK_LWIN | VK_RWIN) && !mask_key(),
                 };
@@ -518,6 +553,17 @@ mod tests {
             assert_eq!(next[2].key, Some(Key::Switch(true)));
             assert_eq!(next[5].key, Some(Key::SwitchDone));
         }
+    }
+    #[test]
+    fn task_view_desktop_and_native_start_pass_through() {
+        for on in [ALL, On { win: false, ..ALL }] {
+            for key in [TAB, VK_D.0] {
+                let chord = [(LWIN, true), (key, true), (key, false), (LWIN, false)];
+                assert!(run(&mut Machine::default(), &on, &chord).iter().all(|v| *v == Verdict::default()));
+            }
+        }
+        let native = On { win: false, ..ALL };
+        assert!(run(&mut Machine::default(), &native, &[(LWIN, true), (LWIN, false)]).iter().all(|v| *v == Verdict::default()));
     }
     #[test]
     fn numbered_apps() {
