@@ -155,6 +155,7 @@ pub enum Act {
     Open(What),
     Toggle(What),
     Close,
+    Shortcut(os::keys::WindowsShortcut),
     App(String),
     Windows(String),
     Launch(String),
