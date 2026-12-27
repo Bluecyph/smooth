@@ -151,6 +151,7 @@ pub fn key(st: &State, w: &What) -> Key {
         // The results are chrome, not a list, and the panel changes size: a page change.
         What::Start => (format!("start{}", st.draft(Field::Search).is_empty()), String::new()),
         What::Update => (format!("update{:?}", std::mem::discriminant(&st.update.stage)), String::new()),
+        What::Quick(q @ (Quick::Sound | Quick::Mixer | Quick::Inputs)) => ("sound".into(), format!("{q:?}")),
         What::Settings(p) => ("settings".into(), format!("{p:?}")),
         w => (format!("{w:?}"), String::new()),
     };
@@ -257,6 +258,11 @@ mod tests {
         st.sort = smooth_core::stash::Sort::Pictures;
         assert_eq!(change(&clips, &key(&st, &What::Clips)), Change::Content);
         assert_eq!(change(&key(&st, &What::Quick(Quick::Main)), &key(&st, &What::Quick(Quick::Wifi))), Change::Page);
+        let mixer = key(&st, &What::Quick(Quick::Mixer));
+        assert_eq!(change(&key(&st, &What::Quick(Quick::Main)), &mixer), Change::Page);
+        for q in [Quick::Sound, Quick::Inputs] {
+            assert_eq!(change(&key(&st, &What::Quick(q)), &mixer), Change::Content);
+        }
         assert_eq!(change(&key(&st, &What::Welcome(0)), &key(&st, &What::Welcome(1))), Change::Page);
         assert_eq!(change(&home, &key(&st, &What::Settings(Page::General))), Change::Page);
     }

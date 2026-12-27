@@ -142,6 +142,7 @@ Power = Energie
 Brightness = Helligkeit
 Volume = Lautstärke
 Volume mixer = Lautstärkemixer
+Mixer = Mixer
 Quiet = Ruhe
 Dark = Dunkel
 Light = Hell

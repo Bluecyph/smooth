@@ -168,6 +168,7 @@ Power = Zasilanie
 Brightness = Jasność
 Volume = Głośność
 Volume mixer = Mikser głośności
+Mixer = Mikser
 Quiet = Cisza
 Dark = Ciemny
 Light = Jasny
