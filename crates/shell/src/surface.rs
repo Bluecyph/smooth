@@ -3,7 +3,7 @@
 use crate::state::{Field, State, What};
 use crate::ui::{draw_sprite, Ctx, Drawn, Out, Spot, Sprite, Ui};
 use crate::views;
-use smooth_compose::glass::{fade, go, scale, zoom};
+use smooth_compose::glass::{crossfade, fade, go, scale, zoom};
 use smooth_compose::parts::{glide, soft_edges, Caret, Frame, Lens, Marquee, Wave};
 use smooth_compose::play;
 use smooth_compose::{Gfx, Glass, GlassStyle, Layer, Shape};
@@ -235,6 +235,66 @@ pub enum Poke {
 pub const LEAP: f32 = 15.0;
 pub const STEP: f32 = 6.0;
 
+/// Only the middle of a song pill switches. The cover, wave and glass stay put.
+/// Keep two surfaces so a reversal can use their current opacities, even with
+/// a scrolling title. Only the incoming layer contributes hit targets.
+struct SongLayer {
+    ink: Layer,
+    marquee: Option<(Rect, String, Marquee)>,
+}
+
+struct Music {
+    current: SongLayer,
+    spare: SongLayer,
+    /// None while showing controls. A skip must not restart the button fade.
+    title: Option<(String, String)>,
+}
+
+impl Music {
+    fn new(cx: &Cx, parent: &ContainerVisual, title: Option<(String, String)>) -> Result<Self> {
+        let layer = |opacity| -> Result<SongLayer> {
+            let ink = cx.gfx.layer()?;
+            ink.visual.SetOpacity(opacity)?;
+            parent.Children()?.InsertAtTop(&ink.visual)?;
+            Ok(SongLayer { ink, marquee: None })
+        };
+        Ok(Self { current: layer(1.0)?, spare: layer(0.0)?, title })
+    }
+
+    fn select(&mut self, title: Option<(String, String)>, motion: Motion) -> Result<()> {
+        if self.title != title {
+            std::mem::swap(&mut self.current, &mut self.spare);
+            self.title = title;
+            crossfade(&self.spare.ink.visual, &self.current.ink.visual, motion.music_fade())?;
+        }
+        Ok(())
+    }
+}
+
+impl SongLayer {
+    fn paint(&mut self, cx: &Cx, at: Rect, r: Rect, controls: bool, out: &mut Out) -> Result<()> {
+        self.ink.paint(at.w, at.h, cx.scale, |p| {
+            let mut ui = Ui::new(p, cx.st, cx.ctx);
+            ui.out = std::mem::take(out);
+            views::bar::music(&mut ui, r, controls);
+            *out = ui.out;
+        })?;
+        let next = out.marquee.take().map(|(r, text, style)| (px(r, cx.scale), text, style));
+        if self.marquee.as_ref().map(|m| (m.0, &m.1)) != next.as_ref().map(|m| (m.0, &m.1)) {
+            let kids = self.ink.visual.Children()?;
+            if let Some((_, _, old)) = self.marquee.take() {
+                kids.Remove(&old.visual)?;
+            }
+            if let Some((r, text, style)) = next {
+                let m = Marquee::new(cx.gfx, r, cx.scale, &text, style)?;
+                kids.InsertAtTop(&m.visual)?;
+                self.marquee = Some((r, text, m));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// One content of the glass. Another panel is a new page fading in; another list under the
 /// same chrome keeps this page and cross-fades only the list.
 pub struct Page {
@@ -248,7 +308,7 @@ pub struct Page {
     focus: Option<Frame>,
     caret: Option<Caret>,
     wave: Option<(Rect, Color, Wave)>,
-    marquee: Option<(Rect, String, Marquee)>,
+    music: Option<Box<Music>>,
     sprites: HashMap<String, Live>,
     /// On their way out: from where to take them, and when.
     gone: Vec<(ContainerVisual, Visual, Instant)>,
@@ -277,7 +337,7 @@ impl Page {
             focus: None,
             caret: None,
             wave: None,
-            marquee: None,
+            music: None,
             sprites: HashMap::new(),
             gone: vec![],
             turned: false,
@@ -317,9 +377,23 @@ impl Page {
         let mut out = Out::default();
         self.chrome.paint(at.w, at.h, k, |p| {
             let mut ui = Ui::new(p, cx.st, cx.ctx);
-            views::draw(&mut ui, w);
+            views::base(&mut ui, w);
             out = ui.out;
         })?;
+        if let Some((r, controls)) = out.music {
+            let title = cx.st.track.as_ref().filter(|_| !controls).map(|t| (t.title.clone(), t.artist.clone()));
+            let music = match &mut self.music {
+                Some(m) => {
+                    m.select(title, cx.motion)?;
+                    m
+                }
+                None => self.music.insert(Box::new(Music::new(cx, &self.root, title)?)),
+            };
+            music.current.paint(cx, at, r, controls, &mut out)?;
+        } else if let Some(m) = self.music.take() {
+            self.drop_part(&m.current.ink.visual);
+            self.drop_part(&m.spare.ink.visual);
+        }
         self.out = out;
         self.parts(cx)?;
         self.sprites(cx)?;
@@ -385,7 +459,13 @@ impl Page {
             Some((r, c)) => {
                 let r = px(r, k);
                 match &mut self.wave {
-                    Some((at, col, w)) if *at == r => {
+                    // A different title width moves the wave, but must not
+                    // reset its live levels. Fractional DPI may round by 1 px.
+                    Some((at, col, w)) if at.h == r.h && (at.w - r.w).abs() <= 1.0 => {
+                        if *at != r {
+                            glide(&w.visual, r.x, r.y, cx.motion.retreat())?;
+                            *at = r;
+                        }
                         if *col != c {
                             *col = c;
                             w.color(cx.gfx, c)?;
@@ -404,24 +484,6 @@ impl Page {
             None => {
                 if let Some(w) = self.wave.take() {
                     self.drop_part(&w.2.visual);
-                }
-            }
-        }
-        match self.out.marquee.clone() {
-            Some((r, t, s)) => {
-                let r = px(r, k);
-                if self.marquee.as_ref().is_none_or(|m| m.0 != r || m.1 != t) {
-                    if let Some(m) = self.marquee.take() {
-                        self.drop_part(&m.2.visual);
-                    }
-                    let m = Marquee::new(cx.gfx, r, k, &t, s)?;
-                    kids.InsertAtTop(&m.visual)?;
-                    self.marquee = Some((r, t, m));
-                }
-            }
-            None => {
-                if let Some(m) = self.marquee.take() {
-                    self.drop_part(&m.2.visual);
                 }
             }
         }
@@ -798,7 +860,7 @@ impl Surface {
         }
         glass.style(style, &cx.st.pal)?;
         glass.set_anchor(anchor.0, anchor.1)?;
-        let mut s = Surface { what: what.clone(), key: views::key(cx.st, what), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], rect: r };
+        let mut s = Surface { what: what.clone(), key: views::key(cx.st, what, cx.ctx.monitor), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], rect: r };
         s.glass.move_to(s.shape(cx, r), None)?;
         s.page.paint(cx, &s.glass, what, r, false)?;
         Ok(s)
@@ -808,7 +870,7 @@ impl Surface {
     }
     /// Show `what` at `r`. Paints only when `dirty` touches what is shown.
     pub fn update(&mut self, cx: &Cx, what: &What, r: Rect, dirty: u32, spring: Option<Spring>) -> Result<()> {
-        let key = views::key(cx.st, what);
+        let key = views::key(cx.st, what, cx.ctx.monitor);
         let mut change = views::change(&self.key, &key);
         let other = self.what != *what;
         if change == views::Change::InPlace && other && !views::flows(&self.what, what) {
@@ -890,6 +952,66 @@ impl Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn music_reuses_two_layers_and_keeps_the_wave_during_skips_and_reversals() {
+        use crate::state::MediaHover;
+        use smooth_core::config::Island;
+        use smooth_platform::media::{Player, Track};
+        use windows::Win32::System::WinRT::*;
+        let _guard = crate::GRAPHICS_TEST.lock().unwrap();
+        let opts = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+        let _queue = unsafe { CreateDispatcherQueueController(opts) }.unwrap();
+        let gfx = Gfx::new().unwrap();
+        let lens = Lens::new(&gfx).unwrap();
+        let glass = Glass::new(&gfx, (1920.0, 1080.0)).unwrap();
+        let ctx = Ctx { apps: 0, monitor: 1, w: 1920.0, h: 1080.0 };
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.cfg.look.marquee = true;
+        st.track = Some(Track {
+            app: "Spotify.exe".into(),
+            title: "A long scrolling song title ".repeat(4),
+            artist: "Someone".into(),
+            playing: true,
+            cover: None,
+            position: 0.0,
+            duration: 180.0,
+            at: Instant::now(),
+            can_next: true,
+            can_prev: true,
+            can_seek: true,
+            sources: 1,
+        });
+        st.players.push(Player { key: 7, app: "Spotify.exe".into(), playing: true, can_play_pause: true, can_prev: true, can_next: true });
+        let width = views::bar::size(&st, &gfx.shared, ctx, Island::Pill).0;
+        let mut page = None;
+        let mut paint = |st: &State, reduced| {
+            let cx = Cx { gfx: &gfx, st, ctx, lens: &lens, motion: Motion { reduced, ..Default::default() }, scale: 1.25 };
+            let page = page.get_or_insert_with(|| Page::new(&cx, &glass).unwrap());
+            let (w, h) = views::bar::size(st, &gfx.shared, ctx, Island::Pill);
+            let at = rect(0.0, 0.0, w, h);
+            page.paint(&cx, &glass, &What::Island(Island::Pill), at, false).unwrap();
+            let layer = &page.music.as_ref().unwrap().current;
+            (layer.ink.visual.clone(), layer.marquee.is_some(), page.wave.as_ref().unwrap().2.visual.clone(), page.out.spots.len())
+        };
+        let (text, marquee, wave, spots) = paint(&st, false);
+        assert!(marquee && spots == 1);
+        st.media_hover = Some(MediaHover { monitor: 1, player: 7, width });
+        let (buttons, marquee, same_wave, spots) = paint(&st, false);
+        assert!(!marquee && spots == 4);
+        assert_ne!(buttons, text);
+        assert_eq!(same_wave, wave);
+        st.track.as_mut().unwrap().title = "Next".into();
+        assert_eq!(paint(&st, false), (buttons.clone(), false, wave.clone(), 4));
+        st.media_hover = None;
+        assert_eq!(paint(&st, false), (text, false, wave.clone(), 1));
+        let short = views::bar::size(&st, &gfx.shared, ctx, Island::Pill).0;
+        assert!(short < width);
+        st.media_hover = Some(MediaHover { monitor: 1, player: 7, width: short });
+        assert_eq!(paint(&st, true), (buttons, false, wave, 4));
+    }
+
     #[test]
     fn strips_meet_without_sharing_a_pixel() {
         for screen in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 3.0] {

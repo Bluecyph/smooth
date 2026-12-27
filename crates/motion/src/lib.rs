@@ -186,6 +186,10 @@ impl Motion {
     pub fn content_in(&self) -> Duration {
         self.time(150.0)
     }
+    /// A quiet exchange between song text and controls, without the panel spring.
+    pub fn music_fade(&self) -> Duration {
+        self.time(220.0)
+    }
     pub fn content_out(&self) -> Duration {
         self.time(80.0)
     }
@@ -295,6 +299,7 @@ mod tests {
     fn reduced_motion_is_instant() {
         let m = Motion { reduced: true, ..Default::default() };
         assert!(m.panel().is_none() && m.content_in().is_zero());
+        assert!(m.music_fade().is_zero());
         let mut a = Animated::new(0.0);
         a.go(Instant::now(), 5.0, m.panel());
         assert_eq!(a.value(Instant::now()), 5.0);

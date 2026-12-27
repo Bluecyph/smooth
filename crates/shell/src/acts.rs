@@ -140,6 +140,9 @@ impl App {
             }
 
             Act::Media(c) => {
+                if self.run.hands_off {
+                    return;
+                }
                 if c == media::Cmd::Toggle {
                     // Do not wait for the player to answer.
                     if let Some(t) = &mut self.st.track {

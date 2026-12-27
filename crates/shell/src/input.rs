@@ -227,13 +227,19 @@ impl App {
         let hit = at.and_then(|(x, y)| self.screens[n].hit(&self.st, x, y)).filter(|(s, _)| self.shown.menu.is_none() || *s == Slot::Menu).map(|(s, p)| (win, s, p));
         self.pointer = at.map(|(x, y)| (win, x, y));
         let over_apps = matches!(hit, Some((_, Slot::Bar(Island::Apps), _)));
-        if hit == self.hover {
+        let was = std::mem::replace(&mut self.hover, hit);
+        // The edge strip and the visible pill share a hit target. A move
+        // between them must start or stop the effect even on the same spot.
+        let pill = |h| matches!(h, Some((_, Slot::Bar(Island::Pill), _)));
+        if pill(was) || pill(hit) {
+            self.sync_music_hover();
+        }
+        if hit == was {
             if let (true, Some((x, _))) = (over_apps, at) {
                 self.screens[n].lens_to(x);
             }
             return;
         }
-        let was = std::mem::replace(&mut self.hover, hit);
         // Another surface than before: that one loses its highlight.
         if let Some((w, slot, _)) = was.filter(|w| hit.is_none_or(|h| (h.0, h.1) != (w.0, w.1))) {
             if let Some(k) = self.index(w) {
@@ -389,7 +395,9 @@ impl App {
                 Grab::Text(*f, slot)
             }
             _ => {
-                if button == Button::Left && matches!(slot, Slot::Bar(_)) {
+                // Give transport buttons local press feedback without bouncing the glass.
+                let transport = slot == Slot::Bar(Island::Pill) && matches!(spot.act, Act::Media(_) | Act::None);
+                if button == Button::Left && matches!(slot, Slot::Bar(_)) && !transport {
                     self.squeeze(n, slot, true);
                 }
                 self.feel(n, slot, place, Some((x, y)));
@@ -435,11 +443,14 @@ impl App {
                 self.squeeze(n, slot, false);
                 self.feel(n, slot, place, None);
                 let hit = self.screens[n].hit(&self.st, x, y);
-                let Some((spot, from)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
+                let released = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r));
                 // The page may have changed in the meantime; then this is a different button.
-                if hit != Some((slot, Some(place))) || spot.label != label {
+                let Some((spot, from)) = released.filter(|(s, _)| hit == Some((slot, Some(place))) && s.label == label) else {
+                    if slot == Slot::Bar(Island::Pill) {
+                        self.point(n, Some((x, y)));
+                    }
                     return;
-                }
+                };
                 let at = At { monitor, slot, from, x, y };
                 match button {
                     Button::Left => self.act(spot.act, at),

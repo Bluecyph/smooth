@@ -345,6 +345,14 @@ pub enum Pill {
     Idle,
 }
 
+/// Hold the button positions through a skip, even if the next title is shorter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MediaHover {
+    pub monitor: isize,
+    pub player: u64,
+    pub width: f32,
+}
+
 pub struct State {
     pub cfg: Config,
     pub look: os::util::SystemLook,
@@ -370,6 +378,7 @@ pub struct State {
     pub icons: RefCell<HashMap<String, Option<Rc<Bitmap>>>>,
     pub wanted: RefCell<HashSet<String>>,
 
+    pub media_hover: Option<MediaHover>,
     pub track: Option<os::media::Track>,
     pub players: Vec<os::media::Player>,
     pub cover: Option<(Arc<Pixels>, Rc<Bitmap>, Option<Color>)>,
@@ -460,6 +469,7 @@ impl State {
             shortcuts: vec![],
             icons: Default::default(),
             wanted: Default::default(),
+            media_hover: None,
             track: None,
             players: vec![],
             cover: None,
@@ -591,6 +601,31 @@ impl State {
             own
         }
     }
+    /// The same keyed Windows transport as the window preview. A second
+    /// session for the same app makes that association ambiguous.
+    pub fn pill_player(&self) -> Option<&os::media::Player> {
+        if !self.cfg.home.media {
+            return None;
+        }
+        let track = self.track.as_ref()?;
+        let mut matches = self.players.iter().filter(|p| p.app == track.app);
+        let p = matches.next()?;
+        (matches.next().is_none() && (p.can_play_pause || p.can_prev || p.can_next)).then_some(p)
+    }
+
+    pub fn controls_on(&self, monitor: isize) -> Option<MediaHover> {
+        self.media_hover.filter(|h| h.monitor == monitor && self.pill_player().is_some_and(|p| p.key == h.player))
+    }
+
+    /// Keep Play available on the pointed screen after pausing. A notification
+    /// or timer still takes priority, and the other screens keep their own view.
+    pub fn pill_on(&self, monitor: isize) -> Pill {
+        match self.pill() {
+            Pill::Next(..) | Pill::Agents if self.controls_on(monitor).is_some() => Pill::Media,
+            other => other,
+        }
+    }
+
     pub fn pill(&self) -> Pill {
         let now = Instant::now();
         let toast = self.toast.as_ref().map(|t| t.until).filter(|t| *t > now);
