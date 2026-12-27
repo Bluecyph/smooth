@@ -32,6 +32,24 @@ fn searching(st: &State) -> bool {
     !st.draft(Field::Search).trim().is_empty()
 }
 
+fn account_name<'a>(nickname: &'a str, windows_name: &'a str) -> &'a str {
+    let nickname = nickname.trim();
+    if nickname.is_empty() {
+        windows_name
+    } else {
+        nickname
+    }
+}
+
+#[test]
+fn start_prefers_the_nickname_and_falls_back_when_cleared() {
+    assert_eq!(account_name("  River Fox  ", "Ada Nowak"), "River Fox");
+    assert_eq!(account_name("Łucja", ""), "Łucja");
+    assert_eq!(account_name("  \t", "Ada Nowak"), "Ada Nowak");
+    assert_eq!(account_name("", "Ada Nowak"), "Ada Nowak");
+    assert_eq!(account_name("", ""), "");
+}
+
 pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
     if searching(st) {
         let list = (st.results.len().min(ROWS) as f32 * ROW).max(CARD + 3.0 * LINE);
@@ -67,7 +85,7 @@ pub fn draw(ui: &mut Ui) {
     let me = foot.cut_left(260.0);
     let pic = rect(me.x, me.cy() - 15.0, 30.0, 30.0);
     ui.p.fill(pic, 15.0, c.accent);
-    let name = if st.user.is_empty() { &st.cfg.general.name } else { &st.user };
+    let name = account_name(&st.cfg.general.name, &st.user);
     let initial: String = name.chars().next().unwrap_or('S').to_uppercase().collect();
     ui.center(&initial, pic, 13.5, 600, c.on_accent);
     ui.text(name, rect(pic.right() + 10.0, me.y, me.w - 40.0, me.h), 13.0, 600, c.text);
