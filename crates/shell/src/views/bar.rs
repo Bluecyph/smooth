@@ -102,11 +102,9 @@ pub fn draw(ui: &mut Ui, i: Island) {
         s.detail = detail(st, i);
         s.take = st.shot.map(|s| s.id).filter(|_| i == Island::Pill && st.pill() == Pill::Shot);
         // Without words on it, it says them when pointed at.
-        s.tip = match i {
-            Island::Ai if st.cfg.ai.detail == Detail::Rings => Some(s.detail.clone()),
-            Island::ShowDesktop => Some(s.label.clone()),
-            _ => None,
-        };
+        if i == Island::ShowDesktop {
+            s.tip = Some(s.label.clone());
+        }
     }
     let a = ui.p.area();
     if a.w <= COMPACT + 1.0 {
@@ -152,11 +150,6 @@ fn detail(st: &State, i: Island) -> String {
             DiskShows::Activity => format!("{}: {}", d.letter, tr("{} active").replace("{}", &percent(d.busy))),
         }),
         Island::Network => format!("{} {}, {} {}", tr("Download"), speed(s.down), tr("Upload"), speed(s.up)),
-        Island::Ai => {
-            let all: Vec<_> = on_bar(st).map(|(p, w)| format!("{} {}", p.name, percent(st.cfg.ai.shown(w.used / 100.0)))).collect();
-            let what = if st.cfg.ai.count == Count::Left && !all.is_empty() { format!("{} ", tr("Left:")) } else { String::new() };
-            what + &all.join(", ")
-        }
         Island::ScreenTime => span(st.screen.total(Date::of(st.now))),
         _ => String::new(),
     }
@@ -191,7 +184,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
         Island::Cpu => w("Processor"),
         Island::Disk => w("Disks"),
         Island::Network => w("Network"),
-        Island::Ai => w("AI limits"),
+        Island::Ai => None, // Each visible account has its own hover and accessibility target.
         Island::Github => w("GitHub"),
         Island::ScreenTime => w("Screen time"),
         Island::Wallpaper => w("Wallpaper"),
@@ -200,10 +193,60 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
     }
 }
 
-/// The AI accounts on the bar, each with the limit that stands for it.
-fn on_bar(st: &State) -> impl Iterator<Item = (&smooth_core::usage::Plan, smooth_core::usage::Window)> {
-    let seats = smooth_core::usage::seats(&st.cfg.ai, &st.accounts);
-    st.accounts.iter().zip(seats).filter(|x| x.1 == smooth_core::config::Seat::Bar).filter_map(|(p, _)| Some((p, p.main(st.cfg.ai.number, utc(st))?)))
+/// One ring per account assigned to the bar. Its size stays put across
+/// readings and resets, even when the busiest limit changes.
+fn ai_limits(f: &mut Flow, st: &State) {
+    use super::widgets::{provider_icon, reset_time, window_name};
+    use smooth_core::config::Seat;
+    let (cfg, c, now) = (&st.cfg.ai, f.c, utc(st));
+    let seats = smooth_core::usage::seats(cfg, &st.accounts);
+    let mut plans = st.accounts.iter().zip(seats).filter(|x| x.1 == Seat::Bar).filter_map(|(p, _)| Some((p, p.main(cfg.number, now)?))).peekable();
+    let action = || Act::Toggle(What::Widget(Island::Ai));
+    if plans.peek().is_none() {
+        f.gap(10.0);
+        f.icon(g::BOLT, 14.0, c.dim);
+        f.gap(7.0);
+        f.text(tr("AI limits"), 12.5, 400, c.dim);
+        f.gap(14.0);
+        if let Some(ui) = &mut f.ui {
+            ui.spot(ui.p.area(), tr("AI limits"), f.h / 2.0, action()).alt = Act::Open(What::Menu(Menu::Bar));
+        }
+        return;
+    }
+    let compact = cfg.detail == Detail::Rings;
+    let gap = if compact { 3.0 } else { 6.0 };
+    let end = if compact { 6.0 } else { 14.0 };
+    while let Some((p, w)) = plans.next() {
+        let start = f.x;
+        let used = w.used / 100.0;
+        let shown = cfg.shown(used);
+        f.gap(if start == 0.0 { 6.0 } else { gap });
+        f.add(28.0, |ui, r| {
+            ui.p.ring(r.cx(), r.cy(), 12.75, 2.5, shown, load_color(&c, used), load_track(&c, used));
+            provider_icon(ui, p, r.center(16.0, 16.0));
+        });
+        if !compact {
+            f.gap(7.0);
+            if cfg.detail == Detail::Names {
+                f.text(&p.name, 12.5, 400, c.dim);
+                f.gap(5.0);
+            }
+            f.sized(&percent(shown), "100%", 13.0, 600, c.text);
+        }
+        f.gap(if plans.peek().is_some() { gap } else { end });
+        if let Some(ui) = &mut f.ui {
+            let name = if p.name == p.maker || p.maker.is_empty() { p.name.clone() } else { format!("{} ({})", p.name, p.maker) };
+            let s = ui.spot(rect(start, 0.0, f.x - start, f.h), &name, f.h / 2.0, action());
+            s.alt = Act::Open(What::Menu(Menu::Bar));
+            s.detail = format!("{} · {}", window_name(&w), limit(cfg, w.used));
+            let reset = reset_time(&w, now);
+            if !reset.is_empty() {
+                s.detail += " · ";
+                s.detail += &reset;
+            }
+            s.tip = Some(format!("{name} · {}", s.detail));
+        }
+    }
 }
 
 pub fn percent(v: f32) -> String {
@@ -231,7 +274,7 @@ pub fn limit(ai: &Ai, used: f32) -> String {
     let p = percent(ai.shown(used / 100.0));
     match ai.count {
         Count::Left => tr("{} left").replace("{}", &p),
-        Count::Used => p,
+        Count::Used => tr("{} used").replace("{}", &p),
     }
 }
 pub fn speed(v: f64) -> String {
@@ -426,6 +469,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         Island::Pill => return pill(f, st),
         Island::Apps => return apps(f, st, ctx),
         Island::Tray => return tray(f, st, ctx),
+        Island::Ai => return ai_limits(f, st),
         Island::ShowDesktop => return f.add(H, |ui, r| ui.p.icon(g::SCREEN, r, 18.0, c.text)),
         Island::Privacy => return privacy(f, st),
         Island::Status => {
@@ -524,40 +568,6 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 f.gap(4.0);
                 f.sized(&speed(v), "88.8 MB/s", 12.5, 400, c.text);
                 f.gap(if glyph == '↓' { 8.0 } else { 0.0 });
-            }
-        }
-        Island::Ai => {
-            let mut any = false;
-            let cfg = &st.cfg.ai;
-            if cfg.detail == Detail::Rings && on_bar(st).next().is_some() {
-                // One small thing, quiet until a limit is nearly used up. The rest is a click away.
-                f.x = (f.h - 24.0) / 2.0;
-                f.add(24.0, |ui, r| {
-                    for (i, (_, w)) in on_bar(st).take(3).enumerate() {
-                        let v = w.used / 100.0;
-                        ui.p.ring(r.cx(), r.cy(), 10.6 - 3.7 * i as f32, 2.3, cfg.shown(v), if v > 0.8 { load_color(&c, v) } else { c.dim }, load_track(&c, v));
-                    }
-                });
-                f.x += (f.h - 24.0) / 2.0;
-                return;
-            }
-            for (p, w) in on_bar(st) {
-                let v = w.used / 100.0;
-                let shown = cfg.shown(v);
-                f.gap(if any { 12.0 } else { 0.0 });
-                any = true;
-                f.add(20.0, |ui, r| ui.p.ring(r.cx(), r.cy(), 8.5, 3.0, shown, load_color(&c, v), load_track(&c, v)));
-                f.gap(7.0);
-                if cfg.detail == Detail::Names {
-                    f.text(&p.name, 12.5, 400, c.dim);
-                    f.gap(5.0);
-                }
-                f.sized(&percent(shown), "88%", 13.0, 600, c.text);
-            }
-            if !any {
-                f.icon(g::BOLT, 14.0, c.dim);
-                f.gap(7.0);
-                f.text(tr("AI limits"), 12.5, 400, c.dim);
             }
         }
         Island::Github => {
@@ -1352,6 +1362,64 @@ mod tests {
         st.volume_until = None;
         assert_eq!(st.pill(), Pill::Idle);
         assert_eq!(size(&st, &sh, ctx, Island::Status), idle_status);
+    }
+
+    #[test]
+    fn ai_rings_have_separate_hover_targets_and_respect_account_and_limit_choices() {
+        use smooth_core::config::{Number, Seat};
+        use smooth_core::usage::{Plan, Window};
+        use windows::Win32::System::WinRT::*;
+        let _guard = crate::GRAPHICS_TEST.lock().unwrap();
+        let queue = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+        let _queue = unsafe { CreateDispatcherQueueController(queue) }.unwrap();
+        let gfx = smooth_compose::Gfx::new().unwrap();
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        let ctx = Ctx { compact_gap: false, apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
+        let show = |st: &State| {
+            let (w, h) = size(st, &gfx.shared, ctx, Island::Ai);
+            assert_eq!(h, H);
+            let mut spots = vec![];
+            gfx.offscreen(w as u32, h as u32, 1.0, |p| {
+                let mut ui = Ui::new(p, st, ctx);
+                draw(&mut ui, Island::Ai);
+                spots = ui.out.spots;
+            })
+            .unwrap();
+            assert!(spots.iter().all(|s| matches!(s.act, Act::Toggle(What::Widget(Island::Ai))) && matches!(s.alt, Act::Open(What::Menu(Menu::Bar)))));
+            assert!(spots.windows(2).all(|a| a[0].r.right() == a[1].r.x));
+            assert_eq!(spots.last().unwrap().r.right(), w);
+            spots
+        };
+        assert_eq!(show(&st)[0].label, tr("AI limits"));
+        let win = |used, length, resets_at| Window { label: String::new(), used, resets_at, length };
+        for name in ["Claude", "Codex", "ChatGPT", "Custom"] {
+            let windows = vec![win(24.0, 18000, 0), win(63.0, 604800, utc(&st) + 7200)];
+            st.accounts.push(Plan { id: name.into(), name: name.into(), maker: name.into(), windows, ..Default::default() });
+        }
+        st.apps.push(smooth_platform::apps::App { id: "local-app".into(), name: "Codex".into(), ..Default::default() });
+        let shown = show(&st);
+        assert_eq!(shown.len(), 3);
+        assert!(st.wanted.borrow().contains("local-app"));
+        assert!(shown[0].tip.as_ref().unwrap().starts_with("Claude · Week · 37% left · resets in "));
+        assert_eq!(shown[1].label, "Codex");
+        assert_eq!(shown[2].label, "ChatGPT");
+        st.cfg.ai.accounts.insert("Custom".into(), Seat::Bar);
+        assert_eq!(show(&st).len(), 4);
+        st.cfg.ai.accounts.insert("Claude".into(), Seat::Hidden);
+        st.cfg.ai.accounts.insert("ChatGPT".into(), Seat::Panel);
+        st.cfg.ai.number = Number::Session;
+        st.cfg.ai.count = Count::Used;
+        let shown = show(&st);
+        assert_eq!(shown.len(), 2);
+        assert_eq!(shown[0].tip.as_deref(), Some("Codex · Session · 24% used"));
+        assert_eq!(shown[1].label, "Custom");
+        st.accounts[1].windows[0].resets_at = 1;
+        assert_eq!(show(&st)[0].detail, "Session · 0% used · just reset");
+        for detail in [Detail::Numbers, Detail::Names] {
+            st.cfg.ai.detail = detail;
+            assert_eq!(show(&st).len(), 2);
+        }
     }
 
     #[test]
