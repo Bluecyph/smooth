@@ -755,7 +755,7 @@ impl App {
             Tick::Restyle => self.restyle(),
             Tick::Display => self.rebuild(),
             Tick::Trim => {
-                if self.shown.panel.is_none() {
+                if self.shown.panel.is_none() && self.shown.settings.is_none() {
                     self.thin_out();
                     self.gfx.trim();
                     util::give_back();
@@ -793,6 +793,14 @@ impl App {
                 if !self.screens.iter().any(|s| s.input == h) {
                     return;
                 }
+                // Moving Settings or opening Start on another display transfers
+                // focus between two input windows belonging to this same shell.
+                if !on {
+                    let next = wins::foreground();
+                    if next != h && self.screens.iter().any(|s| s.input == next) {
+                        return;
+                    }
+                }
                 self.active = on;
                 if self.tray_menu.is_some() {
                     self.tray_foreground(false);
@@ -811,9 +819,10 @@ impl App {
                     if here(&self.shown.menu) {
                         self.close_menu();
                     }
-                    if matches!(self.panel(), Some(What::Settings(_) | What::Welcome(_))) {
+                    if self.shown.settings.is_some() && self.shown.panel.is_none() || matches!(self.panel(), Some(What::Welcome(_))) {
                         // What is typed now goes elsewhere.
                         self.set_field(None);
+                        self.show_focus(None);
                     }
                 }
             }
@@ -1401,12 +1410,23 @@ impl App {
         self.windows();
     }
     pub fn start_over(&mut self) {
+        let settings = self.shown.settings.take();
+        let scroll = settings.as_ref().and_then(|p| self.screen(p.monitor)?.surface(Slot::Settings)).map_or(self.shown.settings_scroll, |s| s.scroll_offset());
         self.timers.retain(|(t, _)| !matches!(t, Tick::Reveal(_)));
         self.revealed = None;
         (self.shown, self.hover, self.pointer, self.focus, self.switch_cursor) = (Shown::default(), None, None, None, None);
+        self.shown.settings = settings;
+        self.shown.settings_scroll = scroll;
         self.grab = crate::input::Grab::None;
         self.gfx.recover();
         if self.build().is_ok() {
+            if let Some(p) = &mut self.shown.settings {
+                if !self.screens.iter().any(|s| s.m.id == p.monitor) {
+                    p.monitor = self.st.main;
+                    p.from = Rect::default();
+                }
+                self.st.monitor = p.monitor;
+            }
             if self.failed >= GIVE_BACK {
                 self.take_over();
             } else {
@@ -1728,7 +1748,7 @@ impl App {
                 away,
                 revealed: self.revealed == Some(id),
                 used: panel == Some(false) && !shot || panel.is_none() && menu,
-                middle: panel == Some(true) || cargo || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id),
+                middle: panel == Some(true) || cargo || self.shown.settings.as_ref().is_some_and(|p| p.monitor == id) || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id),
                 news: !self.game && (pointed || shot || self.news(full)),
             });
             if s.side != side {
@@ -1822,39 +1842,55 @@ impl App {
 
     /// Open a panel. `from`: what it belongs to; found out when not given.
     pub fn open(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>) {
-        self.clear_tray_menu();
-        self.close_menu();
-        self.cancel(Tick::Unhover);
         // A screen that has just lost its bar cannot show anything.
         let monitor = monitor.filter(|m| self.screen(*m).is_some()).unwrap_or_else(|| match &self.shown.panel {
             Some(p) => p.monitor,
             None => self.here(),
         });
-        let island = match &what {
-            What::Widget(i) => *i,
-            What::Weather | What::Quick(_) => Island::Status,
-            What::Start if self.st.cfg.bar.floating_panels => Island::Apps,
-            What::Windows(_) => Island::Apps,
-            _ => Island::Pill,
+        let mut panel = Panel::new(what, monitor, from.unwrap_or_default());
+        if matches!(panel.what, What::Quick(Quick::Inputs | Quick::Sound)) && self.shown.panel.as_ref().is_some_and(|p| p.monitor == monitor && p.anchor == Some(Island::Privacy)) {
+            panel.anchor = Some(Island::Privacy);
+        }
+        if from.is_none() {
+            panel.from = self.panel_button(&panel).unwrap_or_default();
+        }
+        self.show_panel(panel);
+    }
+    /// Keyboard shortcuts and deeper Quick settings pages use the same button as a click.
+    fn panel_button(&self, panel: &Panel) -> Option<Rect> {
+        let s = self.screen(panel.monitor)?;
+        let floating = self.st.cfg.bar.floating_panels;
+        let island = if floating && panel.what == What::Start { Island::Apps } else { panel.anchor.unwrap_or(Island::Pill) };
+        if !floating || !panel.can_expand() {
+            return s.island(island).or_else(|| s.island(Island::Pill));
+        }
+        let target = if island == Island::Privacy {
+            &What::Quick(Quick::Inputs)
+        } else if matches!(panel.what, What::Quick(_)) {
+            &What::Quick(Quick::Main)
+        } else {
+            &panel.what
         };
-        let from = from.or_else(|| {
-            let s = self.screen(monitor)?;
-            if !self.st.cfg.bar.floating_panels || crate::overlay::panel_owner(&what).is_none() {
-                return s.island(island).or_else(|| s.island(Island::Pill));
-            }
-            // Keyboard shortcuts and deeper Quick settings pages use the same button as a click.
-            let target = if matches!(what, What::Quick(_)) { &What::Quick(Quick::Main) } else { &what };
-            let bar = s.surface(Slot::Bar(island)).or_else(|| s.surface(Slot::Bar(Island::Pill)))?;
-            let button = bar.page.out.spots.iter().find(|b| matches!(&b.act, Act::Toggle(w) if w == target));
-            Some(button.map_or(bar.rect, |b| b.r.offset(bar.rect.x, bar.rect.y)))
-        });
+        let bar = s.surface(Slot::Bar(island)).or_else(|| s.surface(Slot::Bar(Island::Pill)))?;
+        let button = bar.page.out.spots.iter().find(|b| matches!(&b.act, Act::Toggle(w) if w == target));
+        Some(button.map_or(bar.rect, |b| b.r.offset(bar.rect.x, bar.rect.y)))
+    }
+    pub fn show_panel(&mut self, panel: Panel) {
+        if matches!(panel.what, What::Settings(_)) {
+            self.open_settings(panel);
+            return;
+        }
+        self.clear_tray_menu();
+        self.close_menu();
+        self.cancel(Tick::Unhover);
+        let (what, monitor) = (panel.what.clone(), panel.monitor);
         let fresh = self.panel() != Some(&what);
         let was = std::mem::take(&mut self.soft);
-        self.shown.panel = Some(Panel { what: what.clone(), monitor, from: from.unwrap_or(rect(0.0, 0.0, 0.0, 0.0)) });
+        self.shown.panel = Some(panel);
         self.passing = None;
         self.shown.tip = None;
         self.st.monitor = monitor;
-        self.focus = None;
+        self.show_focus(None);
         self.set_field(None);
         if fresh {
             self.switch_cursor = matches!(what, What::Switcher).then(|| self.pointer());
@@ -1886,9 +1922,55 @@ impl App {
             }
         }
     }
+    /// Keep the keyboard until the next interaction ends. In particular, a
+    /// Start drag must retain mouse capture and receive Escape after Start folds.
+    pub fn close_keep_focus(&mut self) {
+        let before = self.before;
+        self.close(false);
+        self.before = before;
+    }
+    /// Settings has its own surface. Only its Close button removes it.
+    fn open_settings(&mut self, mut panel: Panel) {
+        self.close_keep_focus();
+        self.cancel(Tick::Unhover);
+        self.set_field(None);
+        self.show_focus(None);
+        let fresh = self.shown.settings.as_ref().is_none_or(|p| p.what != panel.what);
+        if let Some(open) = self.shown.settings.as_ref() {
+            // Page changes and a second invocation reuse the moved window.
+            panel.monitor = open.monitor;
+            panel.from = open.from;
+        } else {
+            panel.from = Rect::default();
+        }
+        if fresh {
+            self.shown.settings_scroll = 0.0;
+            self.prepare(&panel.what);
+        }
+        self.st.monitor = panel.monitor;
+        self.shown.settings = Some(panel);
+        self.focus_monitor(self.st.monitor);
+        self.dirty |= topic::VIEW;
+    }
+
+    pub fn close_settings(&mut self) {
+        if self.shown.settings.take().is_none() {
+            return;
+        }
+        self.shown.settings_scroll = 0.0;
+        self.shown.tip = None;
+        if self.shown.panel.is_none() {
+            self.set_field(None);
+            self.show_focus(None);
+            self.restore_focus(true);
+        }
+        self.dirty |= topic::VIEW;
+        self.later(Tick::Trim, 5000);
+    }
+
     /// Open by pointing: no keyboard, and it leaves with the pointer.
     pub fn open_soft(&mut self, what: What, monitor: isize, from: Rect) {
-        self.shown.panel = Some(Panel { what, monitor, from });
+        self.shown.panel = Some(Panel::new(what, monitor, from));
         self.shown.tip = None;
         self.soft = true;
         self.dirty |= topic::VIEW;
@@ -1962,7 +2044,7 @@ impl App {
             _ => {}
         }
     }
-    /// Close what is open. `back`: return the keyboard to whoever had it.
+    /// Dismiss transient panels and menus. Settings has a separate lifetime.
     pub fn close(&mut self, back: bool) {
         self.clear_tray_menu();
         self.close_menu();
@@ -1982,7 +2064,13 @@ impl App {
         self.soft = false;
         self.switch_cursor = None;
         self.dirty |= topic::VIEW;
+        if let Some(settings) = &self.shown.settings {
+            self.st.monitor = settings.monitor;
+        }
         self.later(Tick::Trim, 5000);
+        self.restore_focus(back);
+    }
+    pub fn restore_focus(&mut self, back: bool) {
         let mine = wins::foreground();
         if back && self.before != 0 && self.screens.iter().any(|s| s.input == mine) {
             // The window that was in front may be the one that was just closed.
@@ -2008,7 +2096,7 @@ impl App {
         self.shown.tip = None;
         self.cancel(Tick::Tip);
         self.focus = None;
-        self.shown.menu = Some(Panel { what, monitor, from: rect(x, y, 0.0, 0.0) });
+        self.shown.menu = Some(Panel::new(what, monitor, rect(x, y, 0.0, 0.0)));
         self.dirty |= topic::VIEW;
         if !self.run.hands_off {
             if let Some(h) = self.screen(monitor).map(|s| s.input) {
@@ -2019,11 +2107,6 @@ impl App {
             }
         }
     }
-    /// Whether this is already open, in any of its variants.
-    pub fn is_open(&self, w: &What, monitor: isize) -> bool {
-        self.shown.panel.as_ref().is_some_and(|p| p.monitor == monitor && (p.what == *w || matches!((&p.what, w), (What::Quick(_), What::Quick(_)))))
-    }
-
     // Things that happen to the user.
 
     fn notes(&mut self, e: notify::Event) {
@@ -2375,9 +2458,13 @@ impl App {
         if was.general.size != now.general.size || was.bar.edge != now.bar.edge || was.bar.all_screens != now.bar.all_screens {
             let open = self.shown.panel.clone();
             self.start_over();
-            // Stay in the settings while trying things out.
-            if let Some(p) = open {
-                self.open(p.what, Some(p.monitor), None);
+            // Settings is preserved by start_over. Restore any other open panel too.
+            if let Some(mut p) = open {
+                if self.screen(p.monitor).is_none() {
+                    p.monitor = self.here();
+                }
+                p.from = self.panel_button(&p).unwrap_or_default();
+                self.show_panel(p);
             }
         }
         let g = |c: &Config| {
