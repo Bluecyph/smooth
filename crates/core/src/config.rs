@@ -16,6 +16,8 @@ macro_rules! choice {
 }
 
 choice!(Edge { Bottom, Top });
+choice!(PillBorder { Classic, Gleam, Pearl, Accent, Off });
+choice!(BorderStrength { Normal, Subtle, Bright });
 choice!(
     /// Which open apps the bar of a screen shows, when there is one on every screen. `MainAndOwn`: all of them on the
     /// main one, elsewhere those with a window there. `Own`: on each those with a window there; pins stay on the main one.
@@ -184,6 +186,8 @@ pub struct Look {
 #[serde(default)]
 pub struct Bar {
     pub edge: Edge,
+    pub pill_border: PillBorder,
+    pub border_strength: BorderStrength,
     pub order: Vec<Island>,
     pub all_screens: bool,
     /// Only with a bar on every screen.
@@ -340,6 +344,8 @@ impl Default for Bar {
         use Island::*;
         Self {
             edge: Edge::Bottom,
+            pill_border: PillBorder::Classic,
+            border_strength: BorderStrength::Normal,
             order: vec![Disk, Memory, Cpu, Status, Pill, Apps, Ai],
             all_screens: true,
             apps_on: AppsOn::Everywhere,
@@ -480,6 +486,21 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pill_borders_are_independent_of_background_and_preserve_old_profiles() {
+        let mut c = Config::parse("[look]\nglass = 'solid'\ntint = 0.78\n[bar]\nall_screens = true");
+        assert_eq!((c.bar.pill_border, c.bar.border_strength), (PillBorder::Classic, BorderStrength::Normal));
+        for &border in PillBorder::ALL {
+            for &strength in BorderStrength::ALL {
+                c.bar.pill_border = border;
+                c.bar.border_strength = strength;
+                let saved = Config::parse(&toml::to_string(&c).unwrap());
+                assert_eq!(saved, c);
+                assert_eq!((saved.look.glass, saved.look.tint, saved.bar.all_screens), (Glass::Solid, 0.78, true));
+            }
+        }
+    }
+
     #[test]
     fn middle_click_keeps_the_old_default_and_remembers_the_choice() {
         let mut c = Config::parse("[bar]\nmagnify = false");

@@ -142,6 +142,7 @@ pub struct Overlay {
     panels: ContainerVisual,
     touch: Touch,
     style: GlassStyle,
+    bar_style: GlassStyle,
     wall: Option<Layer>,
     lens: Lens,
     thumbs: Thumbs,
@@ -198,6 +199,7 @@ impl Overlay {
         root.Children()?.InsertAtTop(&touch.visual)?;
         root.Children()?.InsertAtTop(&bars)?;
         root.Children()?.InsertAtTop(&panels)?;
+        let style = GlassStyle::new(gfx, Backdrop::Solid, scale, Self::shadow(st), &st.pal)?;
         let o = Overlay {
             ctx: Ctx { apps: 0, monitor: m.id, w: m.w as f32 / scale, h: m.h as f32 / scale },
             m: m.clone(),
@@ -210,7 +212,8 @@ impl Overlay {
             bars,
             panels,
             touch,
-            style: GlassStyle::new(gfx, Backdrop::Solid, scale, Self::shadow(st))?,
+            bar_style: Self::pill_style(gfx, &style, st)?,
+            style,
             wall: None,
             lens: Lens::new(gfx)?,
             thumbs: Thumbs::new(show),
@@ -271,12 +274,35 @@ impl Overlay {
             }
             None => Backdrop::Live,
         };
-        self.style = GlassStyle::new(&self.gfx, backdrop, self.scale, Self::shadow(st))?;
+        self.style = GlassStyle::new(&self.gfx, backdrop, self.scale, Self::shadow(st), &st.pal)?;
+        self.bar_style = Self::pill_style(&self.gfx, &self.style, st)?;
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
-        for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
+        for (_, s) in &mut self.bar {
+            s.redo(&cx, &self.bar_style)?;
+        }
+        for s in [&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.tip, &mut self.cargo].into_iter().flatten() {
             s.redo(&cx, &self.style)?;
         }
         self.target = None;
+        Ok(())
+    }
+
+    fn pill_style(gfx: &Gfx, style: &GlassStyle, st: &State) -> Result<GlassStyle> {
+        let bar = &st.cfg.bar;
+        let rim = views::bar::pill_rim(&st.pal, bar.pill_border, bar.border_strength);
+        if rim == Some(smooth_compose::glass::Rim::classic(&st.pal)) {
+            Ok(style.clone())
+        } else {
+            style.with_rim(gfx, rim)
+        }
+    }
+
+    /// Rebind only the shared stroke. The live backdrop and shadow stay in place.
+    pub fn update_borders(&mut self, st: &State) -> Result<()> {
+        self.bar_style = Self::pill_style(&self.gfx, &self.style, st)?;
+        for (_, s) in &self.bar {
+            s.glass.set_rim(&self.bar_style)?;
+        }
         Ok(())
     }
 
@@ -379,7 +405,7 @@ impl Overlay {
                     self.bar.push((*i, s));
                 }
                 None => {
-                    let s = Surface::new(&cx, &self.style, size, &what, *r, edge)?;
+                    let s = Surface::new(&cx, &self.bar_style, size, &what, *r, edge)?;
                     let c = Carrier::new(&self.gfx, &s.glass)?;
                     self.bars.Children()?.InsertAtTop(&c.visual)?;
                     if first || !self.side.shows(*i) {

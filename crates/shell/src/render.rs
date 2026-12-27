@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use windows::core::Result;
 use windows::Win32::System::WinRT::*;
 
-/// `what out.png [light] [en|pl|ru|…] [scale=1.5] [wall=picture.jpg] [accent=#rrggbb]`
+/// `what out.png [light] [en|pl|ru|…] [full] [scale=1.5] [wall=picture.jpg] [accent=#rrggbb]`
 /// With an accent the picture is used as it is, so that several views can be put back into one scene.
 pub fn run(args: &[String]) -> Result<()> {
     unsafe {
@@ -40,6 +40,21 @@ pub fn run(args: &[String]) -> Result<()> {
         gfx.shared.set_locale(smooth_core::i18n::tag());
         let scale: f32 = val("scale").and_then(|s| s.parse().ok()).unwrap_or(1.0);
         let mut st = demo(!has("light"), val("wall"), val("accent").and_then(Color::parse));
+        if let Some(border) = val("border") {
+            use smooth_core::config::{BorderStrength, PillBorder};
+            st.cfg.bar.pill_border = match border {
+                "off" => PillBorder::Off,
+                "gleam" => PillBorder::Gleam,
+                "pearl" => PillBorder::Pearl,
+                "accent" => PillBorder::Accent,
+                _ => PillBorder::Classic,
+            };
+            st.cfg.bar.border_strength = match val("intensity") {
+                Some("subtle") => BorderStrength::Subtle,
+                Some("bright") => BorderStrength::Bright,
+                _ => BorderStrength::Normal,
+            };
+        }
         let name = args.first().map_or("bar", |s| s.as_str());
         if name == "layers" {
             let dir = std::path::PathBuf::from(args.get(1).map_or(".", |s| s.as_str()));
@@ -65,10 +80,11 @@ pub fn run(args: &[String]) -> Result<()> {
             std::process::exit(2);
         };
         let out = args.get(1).cloned().unwrap_or("out.png".into());
-        // The first pass finds out which pictures are needed.
+        // The first pass also measures the scrollable body for full settings previews.
+        let mut extra = 0.0;
         for _ in 0..2 {
             gfx.shared.cut();
-            let (w, h, px) = paint(&gfx, &st, &list, scale)?;
+            let (w, h, px) = paint(&gfx, &st, &list, scale, has("full").then_some(&mut extra))?;
             let wanted: Vec<String> = st.wanted.borrow_mut().drain().collect();
             for k in wanted {
                 let i = crate::icons::load(&k, None).map(|p| Bitmap::new(p.w, p.h, p.bgra));
@@ -394,13 +410,17 @@ fn agent(title: &str, phase: Phase) -> Agent {
     Agent { id: title.into(), title: title.into(), project: "Notes".into(), run: String::new(), phase }
 }
 
-fn glass(p: &mut Painter, st: &State, r: Rect, radius: f32) {
+fn glass(p: &mut Painter, st: &State, r: Rect, what: &What) {
+    let radius = views::radius(what, r.h);
     for i in (1..=14).rev() {
         let g = i as f32 * 1.6;
         p.fill(rect(r.x - g, r.y - g + 5.0, r.w + 2.0 * g, r.h + 2.0 * g), radius + g, Color::BLACK.alpha(if st.pal.dark { 0.018 } else { 0.007 }));
     }
     p.fill_gradient(r, radius, &[(0.0, st.pal.tint.0), (1.0, st.pal.tint.1)], false);
-    p.stroke(r, radius, 1.0, st.pal.rim);
+    let border = if matches!(what, What::Island(_)) { views::bar::pill_rim(&st.pal, st.cfg.bar.pill_border, st.cfg.bar.border_strength) } else { Some(smooth_compose::glass::Rim::classic(&st.pal)) };
+    if let Some(rim) = border {
+        p.rim(r, radius, rim);
+    }
 }
 
 /// One view the way the compositor would show it.
@@ -449,14 +469,14 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
     });
     out
 }
-fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u32, Vec<u8>)> {
+fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32, extra: Option<&mut f32>) -> Result<(u32, u32, Vec<u8>)> {
     let sh = &gfx.shared;
     let mut ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
     let (w, h) = match list.first() {
         None => (1920.0, 130.0),
         Some(x) => {
             let s = views::size(st, sh, ctx, x);
-            (s.0 + 80.0, s.1 + 80.0)
+            (s.0 + 80.0, s.1 + 80.0 + extra.as_deref().copied().unwrap_or_default())
         }
     };
     let (pw, ph) = ((w * scale) as u32, (h * scale) as u32);
@@ -471,14 +491,17 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u
                 for (i, r) in all {
                     let r = r.offset(0.0, h - ctx.h);
                     let what = What::Island(i);
-                    glass(p, st, r, views::radius(&what, r.h));
+                    glass(p, st, r, &what);
                     view(p, st, ctx, &what, r);
                 }
             }
             Some(x) => {
                 let r = rect(40.0, 40.0, w - 80.0, h - 80.0);
-                glass(p, st, r, views::radius(x, r.h));
-                view(p, st, ctx, x, r);
+                glass(p, st, r, x);
+                let out = view(p, st, ctx, x, r);
+                if let (Some(extra), What::Settings(_), Some((viewport, height))) = (extra, x, out.body) {
+                    *extra += (height - viewport.h).max(0.0);
+                }
             }
         }
     })?;

@@ -1,11 +1,12 @@
 //! The bar: the islands and the pill at rest.
 use crate::state::*;
 use crate::ui::*;
+use smooth_compose::glass::Rim;
 use smooth_compose::painter::Shared;
 use smooth_compose::Align;
 use smooth_core::agents::Phase;
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Ai, Count, Detail, DiskShows, Island};
+use smooth_core::config::{Ai, BorderStrength, Count, Detail, DiskShows, Island, PillBorder};
 use smooth_core::date::{countdown, minutes, Date};
 use smooth_core::feeds::Sky;
 use smooth_core::i18n::{plural, span, tr, weekday_short};
@@ -21,6 +22,28 @@ const SHOT_H: f32 = 34.0;
 const SHOT_GAP: f32 = 6.0;
 pub const SHOT_ROUND: f32 = 10.0;
 pub const CODE_SIZE: (f32, f32) = (400.0, 196.0);
+
+/// Shared by the live stroke, the style picker and offscreen previews.
+pub fn pill_rim(c: &Palette, style: PillBorder, strength: BorderStrength) -> Option<Rim> {
+    let white = Color::WHITE;
+    let mut rim = match style {
+        PillBorder::Off => return None,
+        PillBorder::Classic => Rim::classic(c),
+        // Two opposite catches of light, fading away across the middle.
+        PillBorder::Gleam => Rim { from: white.alpha(if c.dark { 0.76 } else { 0.94 }), to: c.accent.alpha(if c.dark { 0.05 } else { 0.18 }), diagonal: true, mirror: true },
+        // A continuous pale upper edge with a softer coloured underside.
+        PillBorder::Pearl => Rim { from: white.alpha(if c.dark { 0.54 } else { 0.98 }), to: c.accent.mix(c.text, 0.42).alpha(if c.dark { 0.24 } else { 0.27 }), diagonal: false, mirror: false },
+        PillBorder::Accent => Rim { from: c.accent.mix(white, if c.dark { 0.22 } else { 0.10 }).alpha(0.95), to: c.accent.alpha(0.43), diagonal: true, mirror: false },
+    };
+    let weight = match strength {
+        BorderStrength::Subtle => 0.52,
+        BorderStrength::Normal => 1.0,
+        BorderStrength::Bright => 1.7,
+    };
+    rim.from.a = (rim.from.a * weight).min(1.0);
+    rim.to.a = (rim.to.a * weight).min(1.0);
+    Some(rim)
+}
 
 /// Lays things out from left to right. Without a painter it only measures.
 struct Flow<'u, 'a, 'p> {
@@ -771,6 +794,29 @@ pub fn code(ui: &mut Ui) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn border_presets_keep_the_original_rim_and_scale_in_both_themes() {
+        for dark in [true, false] {
+            let c = Palette::new(dark, smooth_core::color::rgb(0x5080ff), 0.6);
+            assert_eq!(pill_rim(&c, PillBorder::Classic, BorderStrength::Normal), Some(Rim::classic(&c)));
+            assert!(pill_rim(&c, PillBorder::Gleam, BorderStrength::Normal).unwrap().mirror);
+            assert!(!pill_rim(&c, PillBorder::Pearl, BorderStrength::Normal).unwrap().mirror);
+            for &kind in PillBorder::ALL {
+                let edge = |v| pill_rim(&c, kind, v);
+                if kind == PillBorder::Off {
+                    assert!(BorderStrength::ALL.iter().all(|v| edge(*v).is_none()));
+                    continue;
+                }
+                let [soft, normal, bright] = [BorderStrength::Subtle, BorderStrength::Normal, BorderStrength::Bright].map(|v| edge(v).unwrap());
+                assert!(soft.from.a < normal.from.a && normal.from.a < bright.from.a);
+                assert!(soft.to.a < normal.to.a && normal.to.a < bright.to.a);
+                assert!(bright.from.a <= 1.0 && bright.to.a <= 1.0);
+            }
+        }
+    }
+
     #[test]
     fn show_desktop_is_a_button_without_a_panel() {
         use super::*;

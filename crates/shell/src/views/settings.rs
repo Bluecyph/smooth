@@ -195,6 +195,44 @@ pub fn island_name(i: Island) -> &'static str {
     }
 }
 
+fn pill_borders(l: &mut List) {
+    let title = tr("Pill borders");
+    l.section(title);
+    let area = l.a.cut_top(82.0).inset(0.0, 3.0);
+    let bar = &l.ui.st.cfg.bar;
+    if !l.dry {
+        let ui = &mut l.ui;
+        let c = ui.c;
+        let choices = [(tr("Off"), PillBorder::Off), (tr("Classic"), PillBorder::Classic), (tr("Gleam"), PillBorder::Gleam), (tr("Pearl"), PillBorder::Pearl), (tr("Accent"), PillBorder::Accent)];
+        for ((label, style), cell) in choices.into_iter().zip(area.columns(choices.len(), 7.0)) {
+            let on = bar.pill_border == style;
+            ui.p.fill(cell, ROW_RADIUS, if on { c.accent.alpha(0.14) } else { c.card });
+            if on {
+                ui.p.stroke(cell, ROW_RADIUS, 1.5, c.accent);
+            }
+            let pill = rect(cell.cx() - 38.0, cell.y + 11.0, 76.0, 30.0);
+            ui.p.fill(pill, 15.0, c.solid);
+            if let Some(rim) = super::bar::pill_rim(&c, style, bar.border_strength) {
+                ui.p.rim(pill, 15.0, rim);
+            }
+            for dx in [-8.0, 0.0, 8.0] {
+                ui.p.circle(pill.cx() + dx, pill.cy(), 2.0, c.dim);
+            }
+            ui.center(label, rect(cell.x, cell.y + 44.0, cell.w, 25.0), 13.0, if on { 600 } else { 400 }, if on { c.text } else { c.dim });
+            let s = ui.spot(cell, label, ROW_RADIUS, Act::Set(Rc::new(move |c| c.bar.pill_border = style)));
+            s.role = Role::Radio(on);
+            s.detail = title.into();
+        }
+    }
+    if bar.pill_border != PillBorder::Off {
+        l.pick(
+            tr("Border intensity"),
+            "",
+            picks!(bar.border_strength, bar.border_strength; tr("Subtle") => BorderStrength::Subtle, tr("Normal") => BorderStrength::Normal, tr("Bright") => BorderStrength::Bright),
+        );
+    }
+}
+
 fn rows(l: &mut List, p: Page) {
     let st = l.ui.st;
     let cfg = &st.cfg;
@@ -228,6 +266,7 @@ fn rows(l: &mut List, p: Page) {
             }
             accent(l);
             l.field(tr("Typeface"), tr("Name of an installed font; empty for the system one"), Field::Font, "Segoe UI");
+            pill_borders(l);
             l.section(tr("Motion"));
             l.pick(tr("Character"), "", picks!(cfg.look.style, look.style; tr("Springy") => MotionStyle::Springy, tr("Calm") => MotionStyle::Calm));
             l.pick(tr("Speed"), "", picks!(cfg.look.speed, look.speed; tr("Relaxed") => MotionSpeed::Relaxed, tr("Normal") => MotionSpeed::Normal, tr("Snappy") => MotionSpeed::Snappy));

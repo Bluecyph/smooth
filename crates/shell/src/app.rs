@@ -2105,7 +2105,7 @@ impl App {
 
     /// Change the settings and do whatever follows from the change.
     pub fn set(&mut self, f: impl FnOnce(&mut Config)) {
-        let was = self.st.cfg.clone();
+        let mut was = self.st.cfg.clone();
         f(&mut self.st.cfg);
         self.st.cfg.repair();
         let now = self.st.cfg.clone();
@@ -2114,6 +2114,21 @@ impl App {
         }
         self.unsaved.config = true;
         self.after(Tick::Save, 400);
+        if (was.bar.pill_border, was.bar.border_strength) != (now.bar.pill_border, now.bar.border_strength) {
+            for s in &mut self.screens {
+                if s.update_borders(&self.st).is_err() {
+                    self.after(Tick::Restyle, 0);
+                    break;
+                }
+            }
+            // The border change is handled. Leave all other settings comparisons intact.
+            was.bar.pill_border = now.bar.pill_border;
+            was.bar.border_strength = now.bar.border_strength;
+            if was == now {
+                self.dirty |= topic::VIEW;
+                return;
+            }
+        }
         if was.look != now.look || was.general.language != now.general.language {
             if was.look.font != now.look.font {
                 self.gfx.shared.set_family(&now.look.font);

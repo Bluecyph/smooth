@@ -37,14 +37,47 @@ pub enum Backdrop {
     Solid,
 }
 
+/// Two colours on the existing one-pixel stroke. Relative coordinates follow
+/// the glass through changes of width, height and corner radius.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rim {
+    pub from: Color,
+    pub to: Color,
+    pub diagonal: bool,
+    pub mirror: bool,
+}
+
+impl Rim {
+    pub fn classic(p: &Palette) -> Self {
+        Self { from: p.rim, to: p.rim.alpha(p.rim.a * 0.3), diagonal: false, mirror: false }
+    }
+
+    fn brush(self, c: &Compositor) -> Result<CompositionLinearGradientBrush> {
+        let b = c.CreateLinearGradientBrush()?;
+        let reach = if self.mirror { 0.5 } else { 1.0 };
+        b.SetMappingMode(CompositionMappingMode::Relative)?;
+        b.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
+        b.SetEndPoint(Vector2 { X: if self.diagonal { reach } else { 0.0 }, Y: reach })?;
+        if self.mirror {
+            b.SetExtendMode(CompositionGradientExtendMode::Mirror)?;
+        }
+        let colors = b.ColorStops()?;
+        colors.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(self.from))?)?;
+        colors.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(self.to))?)?;
+        Ok(b)
+    }
+}
+
+#[derive(Clone)]
 pub struct GlassStyle {
     pub backdrop: Backdrop,
     pub shadow: CompositionNineGridBrush,
     pub shadow_reach: f32,
+    rim: Option<CompositionLinearGradientBrush>,
 }
 
 impl GlassStyle {
-    pub fn new(gfx: &Rc<Gfx>, backdrop: Backdrop, scale: f32, strength: f32) -> Result<GlassStyle> {
+    pub fn new(gfx: &Rc<Gfx>, backdrop: Backdrop, scale: f32, strength: f32, p: &Palette) -> Result<GlassStyle> {
         let (reach, corner) = ((34.0 * scale).round(), (22.0 * scale).round());
         let inset = reach + corner;
         let n = (inset * 2.0) as u32 + 2;
@@ -55,7 +88,12 @@ impl GlassStyle {
         let nine = gfx.compositor.CreateNineGridBrush()?;
         nine.SetInsets(inset)?;
         nine.SetSource(layer.brush())?;
-        Ok(GlassStyle { backdrop, shadow: nine, shadow_reach: reach })
+        Ok(GlassStyle { backdrop, shadow: nine, shadow_reach: reach, rim: Some(Rim::classic(p).brush(&gfx.compositor)?) })
+    }
+
+    /// Share the background, shadow and a single border brush across a display.
+    pub fn with_rim(&self, gfx: &Gfx, rim: Option<Rim>) -> Result<Self> {
+        Ok(Self { rim: rim.map(|r| r.brush(&gfx.compositor)).transpose()?, ..self.clone() })
     }
 }
 
@@ -247,17 +285,19 @@ impl Glass {
         tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.tint.1))?)?;
         self.tint.SetBrush(&tint)?;
 
-        let rim = c.CreateLinearGradientBrush()?;
-        rim.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
-        rim.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
-        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.rim))?)?;
-        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.rim.alpha(p.rim.a * 0.3)))?)?;
-        self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?.SetStrokeBrush(&rim)?;
+        self.set_rim(s)?;
 
         self.shadow.SetBrush(&s.shadow)?;
         let r = s.shadow_reach;
         self.shadow.StartAnimation(h!("Offset"), &expr(&HSTRING::from(format!("Vector3(g.px - g.w * g.ax - {r}, g.py - g.h * g.ay - {r} + {}, 0)", (r * 0.18).round())))?)?;
         self.shadow.StartAnimation(h!("Size"), &expr(&HSTRING::from(format!("Vector2(g.w + {}, g.h + {})", r * 2.0, r * 2.0)))?)
+    }
+
+    pub fn set_rim(&self, style: &GlassStyle) -> Result<()> {
+        if let Some(brush) = style.rim.as_ref() {
+            self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?.SetStrokeBrush(brush)?;
+        }
+        self.rim.SetIsVisible(style.rim.is_some())
     }
 
     pub fn resize_overlay(&self, w: f32, h: f32) -> Result<()> {
@@ -495,4 +535,52 @@ pub fn scale(v: &impl Interface, from: Option<f32>, to: f32, on: Option<Spring>,
 /// Quick start, long soft landing.
 pub fn ease(c: &Compositor) -> Result<CubicBezierEasingFunction> {
     c.CreateCubicBezierEasingFunction(Vector2 { X: 0.16, Y: 1.0 }, Vector2 { X: 0.3, Y: 1.0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a Windows compositor and graphics device"]
+    fn changing_rims_keeps_one_stroke_and_the_same_backdrop() -> Result<()> {
+        use windows::Win32::System::WinRT::*;
+        unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
+        let _queue =
+            unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
+        let gfx = Gfx::new()?;
+        let palette = Palette::new(true, Color::WHITE, 0.62);
+        let normal = GlassStyle::new(&gfx, Backdrop::Solid, 1.3, 1.0, &palette)?;
+        let g = Glass::new(&gfx, (3440.0, 1440.0))?;
+        g.style(&normal, &palette)?;
+        g.set_anchor(0.5, 1.0)?;
+        g.show()?;
+        let stroke = g.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?;
+        let background = g.backdrop.Brush()?;
+        let tint = g.tint.Brush()?;
+        let shadow = g.shadow.Brush()?;
+        let classic = Rim::classic(&palette);
+        for edge in [Some(classic), Some(Rim { diagonal: true, mirror: true, ..classic }), None, Some(Rim { diagonal: true, ..classic }), Some(classic)] {
+            let style = normal.with_rim(&gfx, edge)?;
+            g.set_rim(&style)?;
+            assert_eq!(g.rim.IsVisible()?, edge.is_some());
+            if let Some(edge) = edge {
+                let brush = stroke.StrokeBrush()?.cast::<CompositionLinearGradientBrush>()?;
+                assert_eq!(brush.ColorStops()?.Size()?, 2);
+                assert_eq!(brush.ExtendMode()? == CompositionGradientExtendMode::Mirror, edge.mirror);
+                assert_eq!(brush.MappingMode()?, CompositionMappingMode::Relative);
+            }
+            for target in [Shape { rect: rect(320.0, 1350.0, 64.0, 46.0), radius: 23.0 }, Shape { rect: rect(40.0, 720.0, 640.0, 676.0), radius: 28.0 }] {
+                g.move_to(target, None)?;
+                assert_eq!(g.target(), target);
+                assert_eq!(g.rim.Shapes()?.Size()?, 1);
+                assert_eq!(g.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?, stroke);
+                assert_eq!(stroke.StrokeThickness()?, 1.0);
+                assert_eq!(g.backdrop.Brush()?, background);
+                assert_eq!(g.shadow.Brush()?, shadow);
+                assert_eq!(g.tint.Brush()?, tint);
+            }
+        }
+        Ok(())
+    }
 }

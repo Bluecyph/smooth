@@ -256,6 +256,25 @@ impl<'a> Painter<'a> {
             unsafe { self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &b) }
         }
     }
+    /// Direct2D equivalent of the compositor border, for static previews.
+    pub fn rim(&self, a: Rect, radius: f32, rim: crate::glass::Rim) {
+        let a = a.inset(0.5, 0.5);
+        if a.w <= 0.0 || a.h <= 0.0 {
+            return;
+        }
+        let q = (radius - 0.5).max(0.0).min(a.w / 2.0).min(a.h / 2.0);
+        let end = if rim.diagonal {
+            // Project the diagonal in unit coordinates before stretching to the pill.
+            let k = 2.0 * a.w * a.h / (a.w * a.w + a.h * a.h);
+            (a.x + k * a.h, a.y + k * a.w)
+        } else {
+            (a.x, a.bottom())
+        };
+        let stops = [(0.0, rim.from), (if rim.mirror { 0.5 } else { 1.0 }, rim.to), (1.0, rim.from)];
+        if let Some(b) = self.gradient(&stops[..if rim.mirror { 3 } else { 2 }], (a.x, a.y), end) {
+            unsafe { self.dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &b, 1.0, None) }
+        }
+    }
     pub fn stroke(&self, a: Rect, radius: f32, width: f32, col: Color) {
         let a = a.inset(width / 2.0, width / 2.0);
         let q = (radius - width / 2.0).max(0.0).min(a.w / 2.0).min(a.h / 2.0);
