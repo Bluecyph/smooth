@@ -477,7 +477,8 @@ impl App {
             // Remember that it is on its way, or it would be asked for with every repaint.
             if self.st.icons.borrow_mut().insert(k.clone(), None).is_none() {
                 let window = self.st.tasks.iter().find(|t| t.id == k).and_then(|t| t.windows.first().copied());
-                self.to.loader.load(k, window);
+                let online = !self.run.trial && !self.run.hands_off && crate::icons::pinned_site(&self.st.cfg, &k);
+                self.to.loader.load(k, window, online);
             }
         }
         self.check_focus();
@@ -959,6 +960,10 @@ impl App {
             }
             Msg::Net(n) => {
                 if st.net != n {
+                    if n.online && !st.net.online && st.cfg.feeds.site_icons {
+                        st.icons.borrow_mut().retain(|key, p| p.is_some() || !crate::icons::pinned_site(&st.cfg, key));
+                        self.dirty |= topic::ICONS;
+                    }
                     st.net = n;
                     self.dirty |= topic::NET;
                 }
@@ -1019,7 +1024,10 @@ impl App {
             Msg::Copied(c) => self.copied(c),
             Msg::Dragged => self.drag_on(),
             Msg::Taken(yes) => self.taken(yes),
-            Msg::Icon(k, p) => {
+            Msg::Icon(k, p, generation) => {
+                if !self.to.loader.current(generation) {
+                    return;
+                }
                 // Whatever is still in use will be asked for again.
                 if st.icons.borrow().len() > 500 {
                     st.icons.borrow_mut().retain(|k, _| k.starts_with("tray:"));
@@ -1424,7 +1432,7 @@ impl App {
         }
         for t in smooth_core::tasks::opened(&st.tasks, &tasks).filter(|t| t.id.contains(":\\") && st.icons.borrow().contains_key(&t.id)) {
             // Its picture was looked for while there was no window to ask.
-            self.to.loader.load(t.id.clone(), t.windows.first().copied());
+            self.to.loader.load(t.id.clone(), t.windows.first().copied(), false);
         }
         if tasks != st.tasks || list != st.wins {
             self.dirty |= topic::APPS;
@@ -2114,6 +2122,10 @@ impl App {
         }
         self.unsaved.config = true;
         self.after(Tick::Save, 400);
+        if was.feeds.site_icons != now.feeds.site_icons || was.bar.pins != now.bar.pins || was.bar.start_pins != now.bar.start_pins || was.bar.icons != now.bar.icons {
+            self.to.loader.reset_sites();
+            self.st.icons.borrow_mut().retain(|key, _| !crate::icons::site_candidate(key));
+        }
         if was.look != now.look || was.general.language != now.general.language {
             if was.look.font != now.look.font {
                 self.gfx.shared.set_family(&now.look.font);
